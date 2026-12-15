@@ -7,11 +7,181 @@ import (
 	"github.com/projectdiscovery/gologger"
 )
 
-// EndpointsMatch extracts endpoints from byte data based on regex patterns
-func EndpointsMatch(Body []byte, FilterExtensions []string) []string {
+// EndpointsMatchWithOptions extracts endpoints from byte data based on regex patterns
+// The main extraction regex below must stay unchanged: noise reduction happens
+// strictly in post-processing (README: "post-processing only; core regex unchanged").
+func EndpointsMatchWithOptions(Body []byte, FilterExtensions []string, excluder *Excluder) []string {
+	normalizedExts := ensureNormalizedExtensions(FilterExtensions)
 
-	// Comprehensive regex pattern - captures URLs, endpoints, and file paths ONLY when inside quotes
-	parts := []string{
+	matches := endpointsRe.FindAllStringSubmatch(string(Body), -1)
+
+	var cleanedMatches []string
+	seenLines := make(map[string]struct{}, len(matches))
+	pinLargeBody := len(Body) > largeBodyCloneThreshold
+
+	for _, match := range matches {
+		// The regex captures the URL/path in match[1]
+		if len(match) > 1 {
+			cleanedMatch := match[1]
+
+			// Skip empty matches
+			if cleanedMatch == "" {
+				continue
+			}
+
+			// Skip giant encoded base64 blobs (e.g. window.atob("...") with / chars)
+			if looksLikeBase64Blob(cleanedMatch) {
+				continue
+			}
+
+			// Skip pure MIME type strings and media-type prefixes
+			lower := asciiLower(cleanedMatch)
+			if isMimeTypeString(lower) {
+				continue
+			}
+
+			// Skip date format placeholders (e.g. M/d/yyyy, YYYY-MM-DD) without changing the main regex
+			if looksLikeDateFormatPlaceholder(cleanedMatch) {
+				continue
+			}
+
+			// Skip RegExp.prototype fragments captured as paths, e.g. /.source, /.exec, /.test
+			if looksLikeRegExpProtoFragment(cleanedMatch) {
+				continue
+			}
+
+			// Skip JS regex literal tails, e.g. /g), /gi, /g, /g.test( (not /graph, /g.json)
+			if looksLikeJSRegexTail(cleanedMatch) {
+				continue
+			}
+
+			if strings.HasPrefix(cleanedMatch, "//") {
+				continue
+			}
+
+			// Skip IANA timezone IDs (e.g. Europe/London, America/New_York, Etc/GMT-0)
+			if looksLikeIANATimeZoneID(cleanedMatch) {
+				continue
+			}
+
+			// Skip user-configured excludes
+			if excluder.Match(cleanedMatch) {
+				continue
+			}
+
+			// Check if the cleanedMatch has an excluded extension, ignoring
+			// any query string or fragment (e.g. /app.js?v=1, /font.woff2#h)
+			extCandidate := lower
+			if i := strings.IndexAny(extCandidate, "?#"); i >= 0 {
+				extCandidate = extCandidate[:i]
+			}
+			include := true
+			for _, ext := range normalizedExts {
+				if hasExcludedExtension(extCandidate, ext) {
+					include = false
+					break
+				}
+			}
+
+			// Check for duplicates; clone hits from large bodies so the input
+			// buffer is not pinned by small substrings
+			if include {
+				if _, dup := seenLines[cleanedMatch]; !dup {
+					if pinLargeBody {
+						cleanedMatch = strings.Clone(cleanedMatch)
+					}
+					cleanedMatches = append(cleanedMatches, cleanedMatch)
+					seenLines[cleanedMatch] = struct{}{}
+				}
+			}
+		}
+	}
+
+	return cleanedMatches
+}
+
+// EndpointsMatch extracts endpoints from byte data, filtering out the given
+// file extensions. Kept for backwards compatibility.
+func EndpointsMatch(Body []byte, FilterExtensions []string) []string {
+	return EndpointsMatchWithOptions(Body, NormalizeExtensions(FilterExtensions), nil)
+}
+
+// NormalizeExtensions normalizes a user-supplied extension list: trims spaces,
+// lowercases, strips leading dots, drops empties, deduplicates.
+func NormalizeExtensions(exts []string) []string {
+	seen := make(map[string]struct{}, len(exts))
+	normalized := make([]string, 0, len(exts))
+	for _, ext := range exts {
+		ext = strings.ToLower(strings.TrimSpace(ext))
+		ext = strings.TrimPrefix(ext, ".")
+		if ext == "" {
+			continue
+		}
+		if _, dup := seen[ext]; dup {
+			continue
+		}
+		seen[ext] = struct{}{}
+		normalized = append(normalized, ext)
+	}
+	return normalized
+}
+
+// ensureNormalizedExtensions returns exts untouched when already normalized
+// (the hot path from Scanner), avoiding extra allocations while keeping direct
+// callers of EndpointsMatchWithOptions safe against ".js" or " PNG ".
+func ensureNormalizedExtensions(exts []string) []string {
+	for _, ext := range exts {
+		if ext == "" || ext[0] == '.' || ext[len(ext)-1] == ' ' || ext[0] == ' ' || asciiLower(ext) != ext {
+			return NormalizeExtensions(exts)
+		}
+	}
+	return exts
+}
+
+// looksLikeBase64Blob reports whether a non-URL match is a long base64 string
+// (e.g. window.atob("RAAQAAQARQ...") whose '/' characters trick the path regex).
+func looksLikeBase64Blob(s string) bool {
+	if len(s) < 128 || strings.Contains(s, "://") {
+		return false
+	}
+	var slashes, upper, lower, digits int
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			upper++
+		case c >= 'a' && c <= 'z':
+			lower++
+		case c >= '0' && c <= '9':
+			digits++
+		case c == '/':
+			slashes++
+		case c == '+' || c == '=' || c == '_' || c == '-':
+			// valid base64 / base64url char
+		default:
+			// Any space, '.', '?', '#', etc. means it is not a pure base64 blob.
+			return false
+		}
+	}
+	return slashes >= 1 && upper >= 4 && lower >= 4 && digits >= 4
+}
+
+// hasExcludedExtension reports whether the (already lowercased, query/fragment
+// stripped) string ends in "."+ext.
+func hasExcludedExtension(lower string, ext string) bool {
+	return strings.HasSuffix(lower, "."+ext)
+}
+
+// largeBodyCloneThreshold is the body size above which matched substrings are
+// cloned so multi-MB inputs can be garbage-collected promptly.
+const largeBodyCloneThreshold = 64 * 1024
+
+// endpointsRe is the endpoint/URL extraction regex, compiled once.
+// Its pattern is intentionally unchanged (see EndpointsMatchWithOptions).
+var endpointsRe = mustCompileEndpointsRe()
+
+func mustCompileEndpointsRe() *regexp.Regexp {
+	pattern := strings.Join([]string{
 		// Opening context - path must be inside a quoted string (after ' " or `)
 		`(?:['` + "`" + `"]\s*|[=:]\s*['` + "`" + `"]|[,\[\{]\s*['` + "`" + `"])`,
 		// Start main capture group
@@ -47,103 +217,134 @@ func EndpointsMatch(Body []byte, FilterExtensions []string) []string {
 
 		// End capture group
 		`)`,
-	}
-
-	regexPattern := strings.Join(parts, "")
-
-	// Exclude pure MIME type matches from results
-	excludeMimeTypeRule := strings.Join([]string{
-		`text/javascript|N/A|next/router|TLS/SSL|`,
-		`application/x-www-form-urlencoded|multipart/form-data|multipart/mixed|multipart/alternative|`,
-		`text/partytown|text/x-component|text/css|text/plain|text/html|text/xml|text/csv|text/markdown|text/babel|text/tsx|text/jsx|text/x-yaml|text/yaml|`,
-		`image/jpeg|image/jpg|image/png|image/svg+xml|image/gif|image/tiff|image/webp|image/bmp|image/x-icon|image/vnd.microsoft.icon|image/heic|image/heif|`,
-		`audio/mpeg|audio/wav|audio/webm|audio/aac|audio/ogg|audio/flac|`,
-		`video/mp4|video/mpeg|video/webm|video/ogg|video/mp2t|video/x-msvideo|video/quicktime|`,
-		`font/ttf|font/woff|font/woff2|font/x-woff2|font/x-woff|font/otf|application/font-woff|application/font-woff2|`,
-		`application/octet-stream|binary/octet-stream|application/pdf|application/xml|application/rss+xml|application/atom+xml|`,
-		`application/json|application/ld+json|application/manifest+json|application/x-ndjson|application/graphql|`,
-		`application/x-font-ttf|application/x-font-otf|application/x-sh|application/x-shellscript|application/x-httpd-php|application/x-perl|`,
-		`application/javascript|application/typescript|application/x-typescript|text/x-handlebars-template|text/x-gfm|`,
-		`application/zip|application/gzip|application/x-gzip|application/x-tar|application/x-bzip2|application/x-7z-compressed|application/x-rar-compressed|`,
-		`application/vnd.android.package-archive|application/msword|application/vnd.openxmlformats-officedocument.wordprocessingml.document|`,
-		`application/vnd.ms-excel|application/vnd.openxmlformats-officedocument.spreadsheetml.sheet|`,
-		`application/vnd.ms-powerpoint|application/vnd.openxmlformats-officedocument.presentationml.presentation`,
 	}, "")
-	excludeMimeTypeRe := regexp.MustCompile("^(?:" + excludeMimeTypeRule + ")$")
 
-	// Compile the regular expression
-	re, err := regexp.Compile(regexPattern)
+	re, err := regexp.Compile(pattern)
 	if err != nil {
 		gologger.Fatal().Msgf("Error compiling regex: %s", err)
 	}
+	return re
+}
 
-	matches := re.FindAllStringSubmatch(string(Body), -1)
+// excludeMimeTypes holds exact MIME-type strings dropped from results
+// (matched case-insensitively against the lowercased finding).
+var excludeMimeTypes = map[string]struct{}{
+	"n/a":                            {},
+	"next/router":                    {},
+	"tls/ssl":                        {},
+	"plain/text":                     {},
+	"text/javascript":                {},
+	"application/x-www-form-urlencoded": {},
+	"multipart/form-data":            {},
+	"multipart/mixed":                {},
+	"multipart/alternative":          {},
+	"text/partytown":                 {},
+	"text/x-component":               {},
+	"text/css":                       {},
+	"text/plain":                     {},
+	"text/html":                      {},
+	"text/xml":                       {},
+	"text/csv":                       {},
+	"text/markdown":                  {},
+	"text/babel":                     {},
+	"text/tsx":                       {},
+	"text/jsx":                       {},
+	"text/x-yaml":                    {},
+	"text/yaml":                      {},
+	"image/jpeg":                     {},
+	"image/jpg":                      {},
+	"image/png":                      {},
+	"image/svg+xml":                  {},
+	"image/gif":                      {},
+	"image/tiff":                     {},
+	"image/webp":                     {},
+	"image/bmp":                      {},
+	"image/x-icon":                   {},
+	"image/vnd.microsoft.icon":       {},
+	"image/heic":                     {},
+	"image/heif":                     {},
+	"audio/mpeg":                     {},
+	"audio/wav":                      {},
+	"audio/webm":                     {},
+	"audio/aac":                      {},
+	"audio/ogg":                      {},
+	"audio/flac":                     {},
+	"video/mp4":                      {},
+	"video/mpeg":                     {},
+	"video/webm":                     {},
+	"video/ogg":                      {},
+	"video/mp2t":                     {},
+	"video/x-msvideo":                {},
+	"video/quicktime":                {},
+	"font/ttf":                       {},
+	"font/woff":                      {},
+	"font/woff2":                     {},
+	"font/x-woff2":                   {},
+	"font/x-woff":                    {},
+	"font/otf":                       {},
+	"application/font-woff":          {},
+	"application/font-woff2":         {},
+	"application/octet-stream":       {},
+	"binary/octet-stream":            {},
+	"application/pdf":                {},
+	"application/xml":                {},
+	"application/rss+xml":            {},
+	"application/atom+xml":           {},
+	"application/json":               {},
+	"application/ld+json":            {},
+	"application/manifest+json":      {},
+	"application/x-ndjson":           {},
+	"application/graphql":            {},
+	"application/x-font-ttf":         {},
+	"application/x-font-otf":         {},
+	"application/x-sh":               {},
+	"application/x-shellscript":      {},
+	"application/x-httpd-php":        {},
+	"application/x-perl":             {},
+	"application/javascript":         {},
+	"application/typescript":         {},
+	"application/x-typescript":       {},
+	"text/x-handlebars-template":     {},
+	"text/x-gfm":                     {},
+	"application/zip":                {},
+	"application/gzip":               {},
+	"application/x-gzip":             {},
+	"application/x-tar":              {},
+	"application/x-bzip2":            {},
+	"application/x-7z-compressed":    {},
+	"application/x-rar-compressed":   {},
+	"application/vnd.android.package-archive":                                              {},
+	"application/msword":                                                                   {},
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document":              {},
+	"application/vnd.ms-excel":                                                             {},
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":                    {},
+	"application/vnd.ms-powerpoint":                                                        {},
+	"application/vnd.openxmlformats-officedocument.presentationml.presentation":            {},
+}
 
-	var cleanedMatches []string
-	seenLines := make(map[string]bool)
+// mediaTypePrefixes are case-insensitive prefixes dropped from results
+// (checked against the lowercased finding).
+var mediaTypePrefixes = [...]string{
+	"application/",
+	"text/",
+	"video/",
+	"image/",
+	"audio/",
+	"font/",
+}
 
-	for _, match := range matches {
-		// The new regex captures the URL/path in match[1]
-		if len(match) > 1 {
-			cleanedMatch := match[1]
-
-			// Skip empty matches
-			if cleanedMatch == "" {
-				continue
-			}
-
-			// Skip pure MIME type strings
-			if excludeMimeTypeRe.MatchString(cleanedMatch) {
-				continue
-			}
-
-			// Skip application/* media types (e.g. application/vnd.*, application/wasm) often captured as paths
-			if strings.HasPrefix(strings.ToLower(cleanedMatch), "application/") || strings.HasPrefix(strings.ToLower(cleanedMatch), "text/") || strings.HasPrefix(strings.ToLower(cleanedMatch), "video/") || strings.HasPrefix(strings.ToLower(cleanedMatch), "image/") || strings.HasPrefix(strings.ToLower(cleanedMatch), "audio/") {
-				continue
-			}
-
-			// Skip date format placeholders (e.g. M/d/yyyy, YYYY-MM-DD) without changing the main regex
-			if looksLikeDateFormatPlaceholder(cleanedMatch) {
-				continue
-			}
-
-			// Skip RegExp.prototype.source fragments captured as paths, e.g. /.source,\n              /\bq
-			if strings.HasPrefix(cleanedMatch, "/.source") {
-				continue
-			}
-
-			// Skip JS regex flags + comma/semicolon, e.g. /g, /i, /gi, /m; (not /graph, which has no , or ; right after flags)
-			if looksLikeJSRegexFlagsThenSeparator(cleanedMatch) {
-				continue
-			}
-
-			if strings.HasPrefix(cleanedMatch, "//") {
-				continue
-			}
-
-			// Skip IANA timezone IDs (e.g. Europe/London, America/New_York, Etc/GMT-0)
-			if looksLikeIANATimeZoneID(cleanedMatch) {
-				continue
-			}
-
-			// Check if the cleanedMatch has an excluded extension
-			include := true
-			for _, ext := range FilterExtensions {
-				if strings.HasSuffix(cleanedMatch, "."+ext) {
-					include = false
-					break
-				}
-			}
-
-			// Check for duplicates
-			if include && !seenLines[cleanedMatch] {
-				cleanedMatches = append(cleanedMatches, cleanedMatch)
-				seenLines[cleanedMatch] = true
-			}
+// isMimeTypeString reports whether the lowercased finding is a MIME type
+// string rather than a URL or endpoint.
+func isMimeTypeString(lower string) bool {
+	if _, ok := excludeMimeTypes[lower]; ok {
+		return true
+	}
+	for _, prefix := range mediaTypePrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
 		}
 	}
-
-	return cleanedMatches
+	return false
 }
 
 // looksLikeDateFormatPlaceholder reports strings that are only date mask tokens (M, D, Y)
@@ -184,42 +385,151 @@ var ianaTZAreaPrefixes = map[string]struct{}{
 }
 
 func looksLikeIANATimeZoneID(s string) bool {
+	// Real IANA timezone IDs never carry query strings, fragments, or file extensions.
+	if strings.ContainsAny(s, "?#.") {
+		return false
+	}
 	s = strings.TrimPrefix(s, "/")
-	i := strings.IndexByte(s, '/')
-	if i <= 0 {
+	parts := strings.Split(s, "/")
+	if len(parts) < 2 || len(parts) > 3 {
 		return false
 	}
-	area := s[:i]
-	_, ok := ianaTZAreaPrefixes[area]
-	return ok
-}
-
-// looksLikeJSRegexFlagsThenSeparator is true for "/"+one_or_more_flag_letters+[;,] at the start (regex literal tail).
-// Valid JS flags: g i m s u y d. Stops before paths like /graph (next char after flags is not , or ;).
-func looksLikeJSRegexFlagsThenSeparator(s string) bool {
-	if len(s) < 3 || s[0] != '/' {
+	if _, ok := ianaTZAreaPrefixes[parts[0]]; !ok {
 		return false
 	}
-	i := 1
-	for i < len(s) {
-		switch s[i] {
-		case 'g', 'i', 'm', 's', 'u', 'y', 'd':
-			i++
-		default:
-			if i < 2 {
-				return false
-			}
-			if i >= len(s) {
-				return false
-			}
-			return s[i] == ',' || s[i] == ';'
+	// Every IANA location segment starts with an uppercase ASCII letter
+	// (e.g. Europe/London, America/New_York, America/Argentina/Buenos_Aires,
+	// Etc/GMT-0), keeping real routes like /Asia/users or /Europe/login.
+	for _, seg := range parts[1:] {
+		if seg == "" || seg[0] < 'A' || seg[0] > 'Z' {
+			return false
 		}
 	}
-	if i < 2 {
+	return true
+}
+
+// regExpProtoMembers are RegExp.prototype members accessed with /.member.
+var regExpProtoMembers = [...]string{
+	"test", "exec", "source", "toString", "valueOf", "flags", "global",
+	"ignoreCase", "multiline", "dotAll", "unicode", "sticky", "hasIndices", "compile",
+}
+
+// punctOrSpaceBytes are punctuation/whitespace bytes that may follow a
+// RegExp.prototype member in a truncated regex fragment (e.g. /.source, or
+// /.exec(). Identifier-continuation chars like "-" keep paths such as
+// /.test-results.
+func punctOrSpaceBytes(c byte) bool {
+	switch c {
+	case '(', ')', '[', ']', '{', '}', ',', ';', '.', ' ', '\t', '\r', '\n':
+		return true
+	}
+	return false
+}
+
+// looksLikeRegExpProtoFragment is true for "/."+RegExp.prototype member at the
+// start, when exact or followed by punctuation/whitespace (regex literal that
+// lost its body, e.g. /.source, /.exec(, /.test). Keeps paths like /.test-results.
+func looksLikeRegExpProtoFragment(s string) bool {
+	if len(s) < 3 || s[0] != '/' || s[1] != '.' {
 		return false
 	}
-	if i >= len(s) {
+	rest := s[2:]
+	for _, member := range regExpProtoMembers {
+		if !strings.HasPrefix(rest, member) {
+			continue
+		}
+		tail := rest[len(member):]
+		if tail == "" || punctOrSpaceBytes(tail[0]) {
+			return true
+		}
+	}
+	return false
+}
+
+// jsRegexFlags is the set of valid JS RegExp flag characters.
+func isJSRegexFlag(c byte) bool {
+	switch c {
+	case 'd', 'g', 'i', 'm', 's', 'u', 'v', 'y':
+		return true
+	}
+	return false
+}
+
+// jsRegexTailSeparators are single bytes that commonly follow regex literal
+// flags in JS code (including beautifier parens and whitespace).
+func isJSRegexTailSeparator(c byte) bool {
+	switch c {
+	case ',', ';', ')', ']', '}', ':', ' ', '\t', '\r', '\n':
+		return true
+	}
+	return false
+}
+
+// knownJSRegexFlagSets are multi-char flag combinations treated as regex tails
+// even at end-of-string, where no separator follows. Single-char strings like
+// "/i" or "/d" are real-looking paths and are kept.
+var knownJSRegexFlagSets = map[string]struct{}{
+	"gi": {}, "ig": {}, "gm": {}, "mg": {},
+	"gim": {}, "img": {}, "mgi": {}, "mig": {},
+	"gims": {}, "gimsu": {}, "gimsuy": {}, "gimsuyd": {},
+	"gu": {}, "ug": {}, "iu": {}, "ui": {}, "im": {}, "mi": {},
+	"mu": {}, "um": {}, "su": {}, "us": {}, "yu": {}, "uy": {},
+	"du": {}, "ud": {}, "gv": {}, "vg": {},
+}
+
+// looksLikeJSRegexTail is true for "/"+one_or_more_flag_letters+[sep] at the
+// start (regex literal tail, e.g. /g), /gi;, /g.test(). At end-of-string it
+// only matches known multi-char flag sets (/gi, /gimsuy), never /graph, /im/send.
+func looksLikeJSRegexTail(s string) bool {
+	if len(s) < 2 || s[0] != '/' || !isJSRegexFlag(s[1]) {
 		return false
 	}
-	return s[i] == ',' || s[i] == ';'
+
+	i := 1
+	for i < len(s) && isJSRegexFlag(s[i]) {
+		i++
+	}
+	flags := s[1:i]
+
+	// End of string: only drop known multi-flag combos (e.g. /gi, /gimsuy);
+	// single flags (/i, /d) and multi-flag prefixes of real paths stay.
+	if i == len(s) {
+		_, ok := knownJSRegexFlagSets[flags]
+		return ok
+	}
+
+	rest := s[i:]
+	if isJSRegexTailSeparator(rest[0]) {
+		return true
+	}
+	if strings.HasPrefix(rest, "||") || strings.HasPrefix(rest, "&&") {
+		return true
+	}
+	if rest[0] == '.' {
+		return startsWithRegExpProtoMember(rest[1:])
+	}
+	return false
+}
+
+// startsWithRegExpProtoMember reports whether s starts with a RegExp.prototype
+// member name followed by end-of-string or a non-identifier char (e.g. "test(").
+func startsWithRegExpProtoMember(s string) bool {
+	for _, member := range regExpProtoMembers {
+		if !strings.HasPrefix(s, member) {
+			continue
+		}
+		tail := s[len(member):]
+		if tail == "" {
+			return true
+		}
+		if !isIdentifierChar(tail[0]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isIdentifierChar(c byte) bool {
+	return c == '_' || c == '$' ||
+		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }

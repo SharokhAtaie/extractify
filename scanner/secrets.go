@@ -1,5 +1,7 @@
 package scanner
 
+import "strings"
+
 type Secret struct {
 	Name           string
 	Description    string
@@ -175,7 +177,7 @@ func GetSecretRegexes() []Secret {
 		{
 			"Google Calendar URI",
 			"Google Calendar URI",
-			`(?i)(https\:\/\/(.*)calendar\.google\.com\/calendar\/[0-9a-z\/]+\/embed\?src=[A-Za-z0-9%@&;=\-_\.\/]+)`,
+			`(?i)(https\:\/\/([^\s'"]*)calendar\.google\.com\/calendar\/[0-9a-z\/]+\/embed\?src=[A-Za-z0-9%@&;=\-_\.\/]+)`,
 			[]string{},
 			"?",
 		},
@@ -280,7 +282,7 @@ func GetSecretRegexes() []Secret {
 		{
 			"Discord Bot Token",
 			"Discord Bot Token",
-			`[MN][A-Za-z\d]{23}\.[\w-]{6}\.[\w-]{27}`,
+			`\b[MN][A-Za-z\d]{23}\.[\w-]{6}\.[\w-]{27}\b`,
 			[]string{},
 			"?",
 		},
@@ -301,7 +303,7 @@ func GetSecretRegexes() []Secret {
 		{
 			"JWT Token",
 			"Check For JWT Token",
-			`eyJ[0-9A-Za-z-_]+\.[0-9A-Za-z-_]+\.[0-9A-Za-z-_]{43,}`,
+			`\beyJ[0-9A-Za-z-_]+\.[0-9A-Za-z-_]+\.[0-9A-Za-z-_]{43,}`,
 			[]string{},
 			"?",
 		},
@@ -597,6 +599,43 @@ func GetSecretRegexes() []Secret {
 		},
 	}
 	return regexes
+}
+
+// jsMinerValueGroup is the capture group in "Secrets From js miner" holding
+// the assigned value. The keyword alternation contributes 10 inner capture
+// groups (e.g. api[_-]?(key|token|secret)) before the outer trailing groups,
+// so the value lands in group 19, not the naive count of outer groups.
+const jsMinerValueGroup = 19
+
+// jsMinerNoiseValues are exact assigned values that are JS literals, type
+// names, or placeholder words rather than secrets.
+var jsMinerNoiseValues = map[string]struct{}{
+	"true": {}, "false": {}, "null": {}, "undefined": {}, "none": {}, "nan": {},
+	"bearer": {}, "basic": {},
+	"string": {}, "number": {}, "boolean": {}, "object": {}, "function": {},
+	"required": {}, "optional": {}, "default": {}, "empty": {},
+	"placeholder": {}, "example": {}, "changeme": {},
+	"password": {}, "passwd": {}, "secret": {}, "token": {},
+	"apikey": {}, "api_key": {}, "authorization": {}, "auth": {},
+	"yes": {}, "no": {}, "ok": {},
+	"error": {}, "invalid": {}, "missing": {}, "expired": {}, "unknown": {},
+	"test": {}, "dummy": {}, "sample": {}, "xxx": {}, "xxxx": {},
+	"todo": {}, "na": {}, "n/a": {},
+}
+
+// isJSMinerNoiseMatch reports whether the assigned value captured by
+// "Secrets From js miner" is an obvious non-secret (exact match only, so real
+// tokens like "Bearer eyJ..." or "true_secret_99" are kept).
+func isJSMinerNoiseMatch(match []string) bool {
+	if len(match) <= jsMinerValueGroup {
+		return false
+	}
+	val := strings.ToLower(strings.TrimSpace(match[jsMinerValueGroup]))
+	if len(val) <= 1 {
+		return true
+	}
+	_, noise := jsMinerNoiseValues[val]
+	return noise
 }
 
 // RemoveDuplicateSecrets removes duplicate secrets from the given slice

@@ -3,12 +3,14 @@ package main
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +45,12 @@ type options struct {
 	extractURLs      bool
 	extractSecrets   bool
 	dedup            bool
+	// exclude* control noise filtering for URL/endpoint findings and file walking.
+	exclude           goflags.StringSlice
+	excludeFile       string
+	noDefaultExcludes bool
+	excludeDir        goflags.StringSlice
+	scanAllFiles      bool
 }
 
 // Version of the current build
@@ -78,6 +86,11 @@ func main() {
 		flagSet.BoolVarP(&opt.noColor, "no-color", "nc", false, "Disable colorized output"),
 		flagSet.BoolVar(&opt.dedup, "dedup", false, "Drop duplicate URLs, endpoints, and secret matches across all sources (first occurrence wins)"),
 		flagSet.StringSliceVarP(&opt.filterExt, "filter-extension", "fe", []string{"woff2"}, "List of extensions svg,png (comma-separated)", goflags.FileCommaSeparatedStringSliceOptions),
+		flagSet.StringSliceVarP(&opt.exclude, "exclude", "ex", nil, "Exclude URL/endpoint matches (substring, glob, or re:regex, comma-separated)", goflags.FileCommaSeparatedStringSliceOptions),
+		flagSet.StringVarP(&opt.excludeFile, "exclude-file", "ef", "", "File of exclude patterns for URLs/endpoints (one per line, # comments)"),
+		flagSet.BoolVar(&opt.noDefaultExcludes, "no-default-excludes", false, "Disable built-in default URL/endpoint excludes (e.g. w3.org)"),
+		flagSet.StringSliceVarP(&opt.excludeDir, "exclude-dir", "ed", nil, "Additional directory names to skip in -f directory mode (comma-separated)", goflags.FileCommaSeparatedStringSliceOptions),
+		flagSet.BoolVar(&opt.scanAllFiles, "scan-all-files", false, "Disable default directory and binary file skipping in -f mode"),
 	)
 
 	if err := flagSet.Parse(); err != nil {
@@ -97,6 +110,23 @@ func main() {
 		return
 	}
 
+	// Guard worker count: zero or negative would deadlock or panic below
+	if opt.concurrent <= 0 {
+		logWarn(opt, "invalid -concurrent %d, falling back to 10", opt.concurrent)
+		opt.concurrent = 10
+	}
+
+	// Build the scanner once: all regexes, extensions, and excludes are
+	// compiled here and shared by every worker goroutine.
+	sc, err := buildScanner(opt)
+	if err != nil {
+		logError(opt, "failed to initialize scanner: %v", err)
+		return
+	}
+	for _, werr := range sc.Warnings {
+		logWarn(opt, "%v", werr)
+	}
+
 	// Create results channel with sufficient buffer
 	resultsChan := make(chan ScanResult, 100)
 
@@ -105,7 +135,6 @@ func main() {
 
 	// Start the results collector
 	var outputFile *os.File
-	var err error
 	if opt.output != "" {
 		outputFile, err = os.Create(opt.output)
 		if err != nil {
@@ -124,10 +153,14 @@ func main() {
 	}()
 
 	if opt.file != "" {
-		// Process local file
-		processSingleFile(opt.file, opt, resultsChan)
+		// Process local file or directory
+		processInputFile(opt.file, opt, sc, resultsChan)
 		close(resultsChan)
 		<-collectorDone // Wait for collector to finish
+
+		if opt.output != "" {
+			logInfo(opt, "Results saved to %s", opt.output)
+		}
 		return
 	}
 
@@ -143,7 +176,7 @@ func main() {
 		if fileutil.FileExists(opt.list) {
 			bin, err := os.ReadFile(opt.list)
 			if err != nil {
-				gologger.Error().Msgf("Failed to read file %v: %v", opt.list, err)
+				logError(opt, "Failed to read file %v: %v", opt.list, err)
 			} else {
 				for _, url := range strings.Fields(string(bin)) {
 					if url != "" {
@@ -160,7 +193,7 @@ func main() {
 	if fileutil.HasStdin() {
 		bin, err := io.ReadAll(os.Stdin)
 		if err != nil {
-			gologger.Error().Msgf("Failed to read from stdin: %v", err)
+			logError(opt, "Failed to read from stdin: %v", err)
 		} else {
 			for _, url := range strings.Fields(string(bin)) {
 				if url != "" {
@@ -170,13 +203,18 @@ func main() {
 		}
 	}
 
+	// One shared HTTP client: connection reuse across workers instead of a
+	// new client (and leaked transport) per request.
+	client := newHTTPClient(opt.timeout)
+	defer client.CloseIdleConnections()
+
 	// Create a job queue
 	jobChan := make(chan string, opt.concurrent)
 
 	// Start workers
 	for i := 0; i < opt.concurrent; i++ {
 		wg.Add(1)
-		go worker(jobChan, resultsChan, &wg, opt)
+		go worker(client, jobChan, resultsChan, &wg, opt, sc)
 	}
 
 	// Send jobs to workers
@@ -198,12 +236,88 @@ func main() {
 
 	// Print completion message
 	if opt.output != "" {
-		if !opt.noColor {
-			gologger.Info().Msgf("Results saved to %s", opt.output)
+		logInfo(opt, "Results saved to %s", opt.output)
+	}
+}
+
+// jsonStdout reports whether JSON goes to stdout (where stray log lines would
+// corrupt the output).
+func jsonStdout(opt *options) bool {
+	return opt.json && opt.output == ""
+}
+
+// logInfo prints an info line. In JSON-stdout and no-color modes it goes to
+// stderr as plain [INF] so stdout stays clean; otherwise gologger is used.
+func logInfo(opt *options, format string, args ...any) {
+	if jsonStdout(opt) || opt.noColor {
+		fmt.Fprintf(os.Stderr, "[INF] %s\n", fmt.Sprintf(format, args...))
+		return
+	}
+	gologger.Info().Msgf(format, args...)
+}
+
+// logWarn prints a warning line (see logInfo for the routing rules).
+func logWarn(opt *options, format string, args ...any) {
+	if jsonStdout(opt) || opt.noColor {
+		fmt.Fprintf(os.Stderr, "[WRN] %s\n", fmt.Sprintf(format, args...))
+		return
+	}
+	gologger.Warning().Msgf(format, args...)
+}
+
+// logError prints an error line (see logInfo for the routing rules).
+func logError(opt *options, format string, args ...any) {
+	if jsonStdout(opt) || opt.noColor {
+		fmt.Fprintf(os.Stderr, "[ERR] %s\n", fmt.Sprintf(format, args...))
+		return
+	}
+	gologger.Error().Msgf(format, args...)
+}
+
+// scannerHandle wraps the compiled scanner plus any non-fatal compile warnings.
+type scannerHandle struct {
+	*scanner.Scanner
+	Warnings []error
+}
+
+// buildScanner loads custom patterns and exclude files once, then compiles
+// everything into a single reusable scanner.
+func buildScanner(opt *options) (*scannerHandle, error) {
+	var excludePatterns []string
+	if !opt.noDefaultExcludes {
+		excludePatterns = append(excludePatterns, scanner.DefaultEndpointExcludes()...)
+	}
+	excludePatterns = append(excludePatterns, []string(opt.exclude)...)
+
+	if opt.excludeFile != "" {
+		filePatterns, err := scanner.LoadExcludeFile(opt.excludeFile)
+		if err != nil {
+			return nil, fmt.Errorf("loading exclude file %s: %w", opt.excludeFile, err)
+		}
+		excludePatterns = append(excludePatterns, filePatterns...)
+	}
+
+	var customSecrets []scanner.Secret
+	if opt.extractSecrets && opt.customPatterns != "" {
+		loaded, err := scanner.LoadCustomSecrets(opt.customPatterns)
+		if err != nil {
+			logWarn(opt, "Failed to load custom patterns: %v", err)
 		} else {
-			fmt.Printf("[INF] Results saved to %s\n", opt.output)
+			customSecrets = loaded
 		}
 	}
+
+	core, warns := scanner.New(scanner.Config{
+		FilterExtensions:   []string(opt.filterExt),
+		ExcludePatterns:    excludePatterns,
+		UseDefaultExcludes: false, // defaults already prepended above
+		CustomSecrets:      customSecrets,
+		WantSecrets:        opt.extractSecrets,
+		WantURLs:           opt.extractURLs,
+		WantEndpoints:      opt.extractEndpoints,
+	})
+
+	return &scannerHandle{Scanner: core, Warnings: warns}, nil
 }
 
 // resolveExtractModes sets opt.extract* from flags: -ea runs all; with no -ee/-eu/-es runs all;
@@ -226,148 +340,198 @@ func resolveExtractModes(opt *options) {
 	opt.extractSecrets = opt.secret
 }
 
-// ScanResult represents a result from scanning
+// ScanResult represents a result from scanning. ordered results (files) carry
+// idx so the collector can emit them in walk order regardless of worker timing.
 type ScanResult struct {
 	Source    string
 	Secrets   []scanner.SecretMatched
 	URLs      []string
 	Endpoints []string
 	Error     error
+	idx       int
+	ordered   bool
 }
 
 // Worker function to process URLs concurrently
-func worker(jobs <-chan string, results chan<- ScanResult, wg *sync.WaitGroup, opt *options) {
+func worker(client *http.Client, jobs <-chan string, results chan<- ScanResult, wg *sync.WaitGroup, opt *options, sc *scannerHandle) {
 	defer wg.Done()
 
 	for url := range jobs {
 		result := ScanResult{Source: url}
 
-		data, err := request(url, opt.header, opt.timeout)
+		data, err := requestWithClient(client, url, opt.header)
 		if err != nil {
 			result.Error = err
 			results <- result
 			continue
 		}
 
-		secrets, urls, endpoints := run(data, url, opt.filterExt, opt.customPatterns, opt.extractSecrets, opt.extractURLs, opt.extractEndpoints)
-		result.Secrets = secrets
-		result.URLs = urls
-		result.Endpoints = endpoints
+		out := sc.Scan(url, data)
+		result.Secrets = out.Secrets
+		result.URLs = out.URLs
+		result.Endpoints = out.Endpoints
 
 		results <- result
 	}
 }
 
-// Process a single file
-func processSingleFile(filePath string, opt *options, results chan<- ScanResult) {
-	// Check if the path is a directory
+// Process a local file or directory
+func processInputFile(filePath string, opt *options, sc *scannerHandle, results chan<- ScanResult) {
 	fileInfo, err := os.Stat(filePath)
 	if err != nil {
-		if !opt.noColor {
-			gologger.Error().Msgf("Failed to read file %v: %v", filePath, err)
-		} else {
-			fmt.Printf("[ERR] Failed to read file %v: %v\n", filePath, err)
-		}
+		logError(opt, "Failed to read file %v: %v", filePath, err)
 		return
 	}
 
 	if fileInfo.IsDir() {
-		// Process directory recursively
-		processDirectory(filePath, opt, results)
+		processDirectory(filePath, opt, sc, results)
 		return
 	}
 
-	// Process single file
-	if !opt.noColor {
-		gologger.Info().Msgf("Processing file: %s", filePath)
-	} else {
-		fmt.Printf("[INF] Processing file: %s\n", filePath)
+	if !jsonStdout(opt) {
+		logInfo(opt, "Processing file: %s", filePath)
 	}
 
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		if !opt.noColor {
-			gologger.Error().Msgf("Failed to read file %v: %v", filePath, err)
-		} else {
-			fmt.Printf("[ERR] Failed to read file %v: %v\n", filePath, err)
-		}
-		return
-	}
-
-	secrets, urls, endpoints := run(data, filePath, opt.filterExt, opt.customPatterns, opt.extractSecrets, opt.extractURLs, opt.extractEndpoints)
-
-	results <- ScanResult{
-		Source:    filePath,
-		Secrets:   secrets,
-		URLs:      urls,
-		Endpoints: endpoints,
-	}
-
-	// Wait a moment to ensure all results are processed
-	time.Sleep(100 * time.Millisecond)
+	processFileAt(filePath, 0, opt, sc, results)
 }
 
-// Process a directory recursively
-func processDirectory(dirPath string, opt *options, results chan<- ScanResult) {
+// processFileAt reads, sniff-checks, and scans one file, emitting an ordered
+// ScanResult (empty on skip/error so ordering in the collector is preserved).
+func processFileAt(path string, idx int, opt *options, sc *scannerHandle, results chan<- ScanResult) {
+	result := ScanResult{Source: path, idx: idx, ordered: true}
+	defer func() { results <- result }()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		logError(opt, "Failed to read file %v: %v", path, err)
+		return
+	}
+
+	// Skip binary content (NUL byte in the first 8 KB) unless scanning all files
+	if !opt.scanAllFiles && scanner.IsBinaryContent(data) {
+		return
+	}
+
+	out := sc.Scan(path, data)
+	result.Secrets = out.Secrets
+	result.URLs = out.URLs
+	result.Endpoints = out.Endpoints
+}
+
+// Process a directory recursively with opt.concurrent workers. Files are
+// enumerated in walk (lexical) order and assigned sequential indexes; the
+// collector reorders results so output is deterministic despite parallel scans.
+func processDirectory(dirPath string, opt *options, sc *scannerHandle, results chan<- ScanResult) {
+	type fileJob struct {
+		idx  int
+		path string
+	}
+
+	var files []fileJob
+	skipDirs := make(map[string]struct{}, len(opt.excludeDir))
+	for _, dir := range opt.excludeDir {
+		skipDirs[dir] = struct{}{}
+	}
+
 	err := filepath.WalkDir(dirPath, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			logError(opt, "Error walking directory %v: %v", dirPath, err)
+			return nil
 		}
 
-		if !d.IsDir() {
-			data, err := os.ReadFile(path)
-			if err != nil {
-				if !opt.noColor {
-					gologger.Error().Msgf("Failed to read file %v: %v", path, err)
-				} else {
-					fmt.Printf("[ERR] Failed to read file %v: %v\n", path, err)
-				}
-				return nil
+		if d.IsDir() {
+			if path != dirPath && !opt.scanAllFiles && scanner.ShouldSkipDir(d.Name(), skipDirs) {
+				return filepath.SkipDir
 			}
-
-			secrets, urls, endpoints := run(data, path, opt.filterExt, opt.customPatterns, opt.extractSecrets, opt.extractURLs, opt.extractEndpoints)
-
-			results <- ScanResult{
-				Source:    path,
-				Secrets:   secrets,
-				URLs:      urls,
-				Endpoints: endpoints,
-			}
+			return nil
 		}
+
+		// Skip binary assets by extension unless scanning all files
+		if !opt.scanAllFiles && scanner.IsBinaryExt(path) {
+			return nil
+		}
+
+		files = append(files, fileJob{idx: len(files), path: path})
 		return nil
 	})
 
 	if err != nil {
-		if !opt.noColor {
-			gologger.Error().Msgf("Error walking directory %v: %v", dirPath, err)
-		} else {
-			fmt.Printf("[ERR] Error walking directory %v: %v\n", dirPath, err)
-		}
+		logError(opt, "Error walking directory %v: %v", dirPath, err)
+		return
 	}
+
+	jobs := make(chan fileJob, opt.concurrent)
+	var wg sync.WaitGroup
+	for i := 0; i < opt.concurrent; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				processFileAt(job.path, job.idx, opt, sc, results)
+			}
+		}()
+	}
+
+	for _, job := range files {
+		jobs <- job
+	}
+	close(jobs)
+	wg.Wait()
 }
 
-// Collect and process results
+// Collect and process results. Ordered results are buffered and emitted in
+// idx order so console streaming, -dedup first-seen ordering, and JSON output
+// stay deterministic while scanning runs in parallel.
 func collectResults(results <-chan ScanResult, outputFile *os.File, opt *options, humanConsole, writeJSON bool) {
 	var aggregated []ScanResult
 	needAgg := writeJSON || (humanConsole && opt.dedup)
 
-	for result := range results {
-		if result.Error != nil {
-			if !opt.noColor {
-				gologger.Error().Msgf("Error processing %s: %v", result.Source, result.Error)
-			} else {
-				fmt.Printf("[ERR] Error processing %s: %v\n", result.Source, result.Error)
-			}
-			continue
+	nextIdx := 0
+	pending := make(map[int]ScanResult)
+
+	emit := func(r ScanResult) {
+		if r.Error != nil {
+			logError(opt, "Error processing %s: %v", r.Source, r.Error)
+			return
 		}
 
 		if humanConsole && !opt.dedup {
 			handleResults(opt.extractEndpoints, opt.extractURLs, opt.extractSecrets,
-				result.Secrets, result.URLs, result.Endpoints, result.Source, nil, !opt.noColor)
+				r.Secrets, r.URLs, r.Endpoints, r.Source, nil, !opt.noColor)
 		}
 
 		if needAgg {
-			aggregated = append(aggregated, result)
+			aggregated = append(aggregated, r)
+		}
+	}
+
+	for result := range results {
+		if !result.ordered {
+			emit(result)
+			continue
+		}
+		pending[result.idx] = result
+		for {
+			r, ok := pending[nextIdx]
+			if !ok {
+				break
+			}
+			delete(pending, nextIdx)
+			nextIdx++
+			emit(r)
+		}
+	}
+
+	// Drain any stragglers (files that errored before sending still arrive,
+	// so this is only a safety net) in index order.
+	if len(pending) > 0 {
+		idxs := make([]int, 0, len(pending))
+		for i := range pending {
+			idxs = append(idxs, i)
+		}
+		sort.Ints(idxs)
+		for _, i := range idxs {
+			emit(pending[i])
 		}
 	}
 
@@ -396,11 +560,7 @@ func collectResults(results <-chan ScanResult, outputFile *os.File, opt *options
 	}
 
 	if err := encodeJSONResults(out, outData, opt); err != nil {
-		if !opt.noColor {
-			gologger.Error().Msgf("failed to write json results: %v", err)
-		} else {
-			fmt.Printf("[ERR] failed to write json results: %v\n", err)
-		}
+		logError(opt, "failed to write json results: %v", err)
 	}
 }
 
@@ -500,46 +660,6 @@ func encodeJSONResults(w io.Writer, aggregated []ScanResult, opt *options) error
 	return enc.Encode(rows)
 }
 
-func run(Data []byte, Source string, FilterExtension []string, customPatternsFile string, wantSecrets, wantURLs, wantEndpoints bool) ([]scanner.SecretMatched, []string, []string) {
-	var sortedUrls []string
-	var sortedEndpoints []string
-
-	var secretMatchResult []scanner.SecretMatched
-	if wantSecrets {
-		if customPatternsFile != "" {
-			customSecrets, err := scanner.LoadCustomSecrets(customPatternsFile)
-			if err != nil {
-				gologger.Error().Msgf("Failed to load custom patterns: %v", err)
-				secretMatchResult = scanner.SecretsMatch(Source, Data)
-			} else {
-				secretMatchResult = scanner.SecretsMatchWithCustom(Source, Data, customSecrets)
-			}
-		} else {
-			secretMatchResult = scanner.SecretsMatch(Source, Data)
-		}
-	}
-
-	if wantURLs || wantEndpoints {
-		endpointMatchResult := scanner.EndpointsMatch(Data, FilterExtension)
-		for _, v := range endpointMatchResult {
-			if len(v) >= 4 && v[:4] == "http" || len(v) >= 5 && v[:5] == "https" {
-				if !strings.Contains(v, "w3.org") {
-					if wantURLs {
-						sortedUrls = append(sortedUrls, v)
-					}
-					continue
-				}
-			} else {
-				if wantEndpoints {
-					sortedEndpoints = append(sortedEndpoints, v)
-				}
-			}
-		}
-	}
-
-	return secretMatchResult, sortedUrls, sortedEndpoints
-}
-
 func handleResults(extractEndpoints, extractURLs, extractSecrets bool, secrets []scanner.SecretMatched, urls, endpoints []string, input string, outputFile *os.File, colorize bool) {
 	if extractSecrets {
 		handleSecret(secrets, input, outputFile, colorize)
@@ -622,29 +742,49 @@ func parseURL(url string) (*urlutil.URL, error) {
 	return urlx, err
 }
 
-func request(URL string, Header string, timeout int) ([]byte, error) {
-	u, _ := parseURL(URL)
-
-	if u.Host == "" {
-		return nil, fmt.Errorf("%s", "domain is not valid")
-	}
-
-	if u.Scheme == "" {
-		URL = "https://" + u.Host
-	}
-
-	client := &http.Client{
+// newHTTPClient builds the shared HTTP client: one transport for connection
+// reuse across all workers, TLS 1.2+, and a hard 10-redirect cap (returning
+// nil from CheckRedirect would allow redirect loops until timeout).
+func newHTTPClient(timeout int) *http.Client {
+	return &http.Client{
 		Timeout: time.Duration(timeout) * time.Second,
 		Transport: &http.Transport{
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 100,
 			TLSClientConfig: &tls.Config{
 				MinVersion:         tls.VersionTLS12,
 				InsecureSkipVerify: true,
 			},
-			MaxIdleConnsPerHost: 100,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return nil // Allows redirects to be followed
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
 		},
+	}
+}
+
+// normalizeRequestURL validates the target and prepends https:// to
+// scheme-less input, preserving path and query.
+func normalizeRequestURL(rawURL string) (string, error) {
+	u, err := parseURL(rawURL)
+	if err != nil || u == nil || u.Host == "" {
+		return "", fmt.Errorf("%s: %s", "domain is not valid", rawURL)
+	}
+
+	if u.Scheme == "" {
+		return "https://" + strings.TrimSpace(rawURL), nil
+	}
+
+	return rawURL, nil
+}
+
+// requestWithClient performs one GET using the shared client.
+func requestWithClient(client *http.Client, URL string, Header string) ([]byte, error) {
+	URL, err := normalizeRequestURL(URL)
+	if err != nil {
+		return nil, err
 	}
 
 	req, err := http.NewRequest("GET", URL, nil)
@@ -682,6 +822,13 @@ func request(URL string, Header string, timeout int) ([]byte, error) {
 	return body, nil
 }
 
+// request is kept for compatibility with previous call sites.
+func request(URL string, Header string, timeout int) ([]byte, error) {
+	client := newHTTPClient(timeout)
+	defer client.CloseIdleConnections()
+	return requestWithClient(client, URL, Header)
+}
+
 func printUsage() {
 	gologger.Print().Msgf("Extractify - A tool for extracting endpoints, URLs, and secrets from various sources\n")
 
@@ -706,6 +853,11 @@ func printUsage() {
 	gologger.Print().Msgf("\t-json,            	-j     JSON to stdout if no -o; with -o, JSON file only (no human console)")
 	gologger.Print().Msgf("\t-dedup                  Deduplicate URLs, endpoints, and secrets across sources (first file wins)")
 	gologger.Print().Msgf("\t-patterns,        	-p     Custom regex patterns file")
+	gologger.Print().Msgf("\t-exclude,         	-ex    Exclude URL/endpoint matches (substring, glob, or re:regex, comma-separated)")
+	gologger.Print().Msgf("\t-exclude-file,    	-ef    File of exclude patterns (one per line, # comments)")
+	gologger.Print().Msgf("\t-no-default-excludes      Disable built-in default URL/endpoint excludes (e.g. w3.org)")
+	gologger.Print().Msgf("\t-exclude-dir,     	-ed    Additional directory names to skip in -f directory mode")
+	gologger.Print().Msgf("\t-scan-all-files          Disable default directory and binary file skipping in -f mode")
 	gologger.Print().Msgf("\t-version,         	-V     Show version information")
 	gologger.Print().Msgf("\t-no-color,        	-nc    Disable colorized output")
 	gologger.Print().Msgf("\t-filter-extension, -fe   Filter extensions in endpoint results (comma-separated)")
@@ -714,5 +866,7 @@ func printUsage() {
 	gologger.Print().Msgf("\textractify -u https://example.com")
 	gologger.Print().Msgf("\textractify -l urls.txt -es -o results.txt")
 	gologger.Print().Msgf("\textractify -f javascript_files/ -ea")
+	gologger.Print().Msgf("\textractify -f ./js/ -fe woff2,js,png -ex \"goog.,countries.json\" -dedup")
+	gologger.Print().Msgf("\textractify -f ./js/ -ef excludes.txt -dedup -j")
 	gologger.Print().Msgf("\tcat urls.txt | extractify -ea -c 20")
 }

@@ -11,6 +11,7 @@ Extractify extracts **endpoints**, **URLs**, and **secrets** from JavaScript and
 - **Cross-file deduplication** with `-dedup` (first occurrence wins)
 - **Custom secret patterns** via JSON (`-p`)
 - **Endpoint noise reduction** (post-processing only; core regex unchanged): date masks, IANA timezones, common JS regex artifacts, MIME-like strings, and configurable extension filtering
+- **Configurable excludes** for URL/endpoint findings (substring, glob, or regex) and directory/binary file skipping
 
 ## Installation
 
@@ -40,6 +41,11 @@ Run `extractify -h` for the full flag list. Common flags:
 | `-header` | `-H` | Custom request header (`Name: value`) |
 | `-patterns` | `-p` | Custom secrets JSON file |
 | `-filter-extension` | `-fe` | Comma-separated extensions to drop from endpoint hits (default includes `woff2`) |
+| `-exclude` | `-ex` | Comma-separated URL/endpoint exclude patterns (substring, glob, or `re:regex`) |
+| `-exclude-file` | `-ef` | File of exclude patterns (one per line, `#` comments) |
+| `-no-default-excludes` | | Disable built-in default URL/endpoint excludes (e.g. `w3.org`) |
+| `-exclude-dir` | `-ed` | Additional directory names to skip in `-f` directory mode |
+| `-scan-all-files` | | Disable default directory and binary file skipping in `-f` mode |
 | `-version` | `-V` | Print version and exit |
 
 ### Extract types
@@ -79,6 +85,35 @@ extractify -l urls.txt -c 20 -H "Cookie: session=abc"
 
 # Pipe URLs
 cat urls.txt | extractify -eu -json
+```
+
+### Exclude patterns
+
+`-exclude` / `-ex` and `-exclude-file` / `-ef` drop matching **URLs and endpoints** from results (secrets are never excluded):
+
+- Plain text matches case-insensitively as a **substring**: `goog.`, `schema.org`
+- Patterns with `*` or `?` are **globs** (case-insensitive; `*` crosses `/`): `*goog*`, `*.svg`, `countries.json*`
+- `re:` prefixes a **Go regular expression**: `re:^/internal/`
+
+Exclude files take one pattern per line; blank lines and `# comments` are ignored:
+
+```text
+# vendor noise
+w3.org
+*goog*
+re:^/chunk-[0-9a-f]+\.
+```
+
+In `-f` directory mode, extractify skips `node_modules`, `.git`, `.svn`, `.hg`, `.idea`, `.vscode` (add more with `-ed`), binary asset extensions (fonts, images, audio/video, archives, executables), and files whose first 8 KB contain a NUL byte. Use `-scan-all-files` to disable all of this.
+
+### Examples
+
+```bash
+# Exclude vendor noise inline
+extractify -f ./js/ -fe woff2,js,png -ex "goog.,countries.json" -dedup
+
+# Exclude file
+extractify -f ./js/ -ef excludes.txt -dedup -j
 ```
 
 ## Custom secret patterns
