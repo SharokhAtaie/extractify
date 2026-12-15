@@ -1,2 +1,7 @@
 .zcode/
 .DS_Store
+/extractify
+*.exe
+*.test
+*.out
+dist/

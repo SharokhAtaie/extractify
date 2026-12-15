@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/SharokhAtaie/extractify/scanner"
+	blconfig "github.com/betterleaks/betterleaks/v2/config"
 	"github.com/logrusorgru/aurora/v4"
 	"github.com/projectdiscovery/goflags"
 	"github.com/projectdiscovery/gologger"
@@ -37,6 +38,9 @@ type options struct {
 	concurrent     int
 	timeout        int
 	customPatterns string
+	minConfidence  string
+	decodeDepth    int
+	matchContext   string
 	filterExt      goflags.StringSlice
 	version        bool
 	noColor        bool
@@ -54,7 +58,7 @@ type options struct {
 }
 
 // Version of the current build
-const VERSION = "1.5.0"
+const VERSION = "1.6.0"
 
 func main() {
 	opt := &options{}
@@ -81,11 +85,14 @@ func main() {
 		flagSet.IntVarP(&opt.timeout, "timeout", "t", 20, "Timeout in seconds for HTTP requests"),
 		flagSet.StringVarP(&opt.output, "output", "o", "", "Output file to write results"),
 		flagSet.BoolVarP(&opt.json, "json", "j", false, "Print JSON to stdout when -o is omitted; with -o, write JSON only (no human-readable console output)"),
-		flagSet.StringVarP(&opt.customPatterns, "patterns", "p", "", "Custom regex patterns file"),
+		flagSet.StringVarP(&opt.customPatterns, "patterns", "p", "", "Custom secret rules file (.toml betterleaks config or legacy .json patterns)"),
+		flagSet.StringVar(&opt.minConfidence, "min-confidence", "", "Minimum secret confidence level (low, medium, high; default medium = drop low/info findings)"),
+		flagSet.IntVar(&opt.decodeDepth, "decode-depth", 0, "Recursive decode passes (e.g. base64/hex) when scanning secrets (0 = disabled)"),
+		flagSet.StringVar(&opt.matchContext, "match-context", "", "Capture surrounding context around secret matches (betterleaks grammar, e.g. 1L or 1L,40C)"),
 		flagSet.BoolVarP(&opt.version, "version", "V", false, "Show version information"),
 		flagSet.BoolVarP(&opt.noColor, "no-color", "nc", false, "Disable colorized output"),
 		flagSet.BoolVar(&opt.dedup, "dedup", false, "Drop duplicate URLs, endpoints, and secret matches across all sources (first occurrence wins)"),
-		flagSet.StringSliceVarP(&opt.filterExt, "filter-extension", "fe", []string{"woff2"}, "List of extensions svg,png (comma-separated)", goflags.FileCommaSeparatedStringSliceOptions),
+		flagSet.StringSliceVarP(&opt.filterExt, "filter-extension", "fe", []string{"woff2", "js", "png", "svg", "webp", "mp3", "ttf", "tsx", "json"}, "List of extensions woff2,js,png,svg,webp,mp3,ttf,tsx,json (comma-separated)", goflags.FileCommaSeparatedStringSliceOptions),
 		flagSet.StringSliceVarP(&opt.exclude, "exclude", "ex", nil, "Exclude URL/endpoint matches (substring, glob, or re:regex, comma-separated)", goflags.FileCommaSeparatedStringSliceOptions),
 		flagSet.StringVarP(&opt.excludeFile, "exclude-file", "ef", "", "File of exclude patterns for URLs/endpoints (one per line, # comments)"),
 		flagSet.BoolVar(&opt.noDefaultExcludes, "no-default-excludes", false, "Disable built-in default URL/endpoint excludes (e.g. w3.org)"),
@@ -110,10 +117,14 @@ func main() {
 		return
 	}
 
-	// Guard worker count: zero or negative would deadlock or panic below
+	// Guard invalid option values before initializing the scanner.
 	if opt.concurrent <= 0 {
 		logWarn(opt, "invalid -concurrent %d, falling back to 10", opt.concurrent)
 		opt.concurrent = 10
+	}
+	if opt.decodeDepth < 0 {
+		logWarn(opt, "invalid -decode-depth %d, falling back to 0", opt.decodeDepth)
+		opt.decodeDepth = 0
 	}
 
 	// Build the scanner once: all regexes, extensions, and excludes are
@@ -121,7 +132,7 @@ func main() {
 	sc, err := buildScanner(opt)
 	if err != nil {
 		logError(opt, "failed to initialize scanner: %v", err)
-		return
+		os.Exit(1)
 	}
 	for _, werr := range sc.Warnings {
 		logWarn(opt, "%v", werr)
@@ -298,24 +309,57 @@ func buildScanner(opt *options) (*scannerHandle, error) {
 	}
 
 	var customSecrets []scanner.Secret
+	var customTOML *blconfig.Config
+	var customTOMLExtends bool
 	if opt.extractSecrets && opt.customPatterns != "" {
-		loaded, err := scanner.LoadCustomSecrets(opt.customPatterns)
-		if err != nil {
-			logWarn(opt, "Failed to load custom patterns: %v", err)
+		if strings.EqualFold(filepath.Ext(opt.customPatterns), ".toml") {
+			loaded, extends, err := scanner.LoadCustomRulesTOML(opt.customPatterns)
+			if err != nil {
+				return nil, fmt.Errorf("loading custom TOML rules %s: %w", opt.customPatterns, err)
+			}
+			customTOML = loaded
+			customTOMLExtends = extends
 		} else {
-			customSecrets = loaded
+			loaded, err := scanner.LoadCustomSecrets(opt.customPatterns)
+			if err != nil {
+				logWarn(opt, "Failed to load custom patterns: %v", err)
+			} else {
+				customSecrets = loaded
+			}
 		}
 	}
 
-	core, warns := scanner.New(scanner.Config{
+	// Normalize the confidence floor: empty (default) means medium so
+	// low-confidence heuristic rules (generic keys/passwords) stay silent
+	// unless explicitly requested with -min-confidence low.
+	minConfidence := strings.ToLower(strings.TrimSpace(opt.minConfidence))
+	if minConfidence == "" {
+		minConfidence = "medium"
+	}
+	switch minConfidence {
+	case "low", "medium", "high":
+	default:
+		logWarn(opt, "invalid -min-confidence %q, falling back to medium", opt.minConfidence)
+		minConfidence = "medium"
+	}
+
+	core, warns, err := scanner.New(scanner.Config{
 		FilterExtensions:   []string(opt.filterExt),
 		ExcludePatterns:    excludePatterns,
 		UseDefaultExcludes: false, // defaults already prepended above
 		CustomSecrets:      customSecrets,
+		CustomTOML:         customTOML,
+		CustomTOMLExtends:  customTOMLExtends,
+		MinConfidence:      minConfidence,
+		DecodeDepth:        opt.decodeDepth,
+		MatchContext:       opt.matchContext,
 		WantSecrets:        opt.extractSecrets,
 		WantURLs:           opt.extractURLs,
 		WantEndpoints:      opt.extractEndpoints,
 	})
+	if err != nil {
+		return nil, err
+	}
 
 	return &scannerHandle{Scanner: core, Warnings: warns}, nil
 }
@@ -497,7 +541,7 @@ func collectResults(results <-chan ScanResult, outputFile *os.File, opt *options
 
 		if humanConsole && !opt.dedup {
 			handleResults(opt.extractEndpoints, opt.extractURLs, opt.extractSecrets,
-				r.Secrets, r.URLs, r.Endpoints, r.Source, nil, !opt.noColor)
+				r.Secrets, r.URLs, r.Endpoints, r.Source, !opt.noColor)
 		}
 
 		if needAgg {
@@ -543,7 +587,7 @@ func collectResults(results <-chan ScanResult, outputFile *os.File, opt *options
 	if humanConsole && opt.dedup {
 		for _, r := range outData {
 			handleResults(opt.extractEndpoints, opt.extractURLs, opt.extractSecrets,
-				r.Secrets, r.URLs, r.Endpoints, r.Source, nil, !opt.noColor)
+				r.Secrets, r.URLs, r.Endpoints, r.Source, !opt.noColor)
 		}
 	}
 
@@ -660,78 +704,77 @@ func encodeJSONResults(w io.Writer, aggregated []ScanResult, opt *options) error
 	return enc.Encode(rows)
 }
 
-func handleResults(extractEndpoints, extractURLs, extractSecrets bool, secrets []scanner.SecretMatched, urls, endpoints []string, input string, outputFile *os.File, colorize bool) {
+func handleResults(extractEndpoints, extractURLs, extractSecrets bool, secrets []scanner.SecretMatched, urls, endpoints []string, input string, colorize bool) {
 	if extractSecrets {
-		handleSecret(secrets, input, outputFile, colorize)
+		handleSecret(secrets, input, colorize)
 	}
 	if extractURLs {
-		handleURL(urls, input, outputFile, colorize)
+		handleURL(urls, input, colorize)
 	}
 	if extractEndpoints {
-		handleEndpoint(endpoints, input, outputFile, colorize)
+		handleEndpoint(endpoints, input, colorize)
 	}
 }
 
-func handleSecret(secrets []scanner.SecretMatched, input string, outputFile *os.File, colorize bool) {
-	if len(secrets) > 0 {
-		if colorize {
-			fmt.Printf("[%s] Secrets %s\n", aurora.Blue("INF"), input)
-		} else {
-			fmt.Printf("[INF] Secrets %s\n", input)
-		}
+func handleSecret(secrets []scanner.SecretMatched, input string, colorize bool) {
+	if len(secrets) == 0 {
+		return
+	}
+	if colorize {
+		fmt.Printf("[%s] Secrets %s\n", aurora.Blue("INF"), input)
+	} else {
+		fmt.Printf("[INF] Secrets %s\n", input)
+	}
 
-		for _, secret := range secrets {
-			var result string
+	for _, secret := range secrets {
+		var result string
+		if colorize {
+			result = fmt.Sprintf("%s: %s\n%s: %s\n", aurora.Green("Name"), secret.Secret.Name, aurora.Green("Match"), secret.Match)
+		} else {
+			result = fmt.Sprintf("Name: %s\nMatch: %s\n", secret.Secret.Name, secret.Match)
+		}
+		if secret.Context != "" {
 			if colorize {
-				result = fmt.Sprintf("%s: %s\n%s: %s\n\n", aurora.Green("Name"), secret.Secret.Name, aurora.Green("Match"), secret.Match)
+				result += fmt.Sprintf("%s: %s\n", aurora.Cyan("Context"), secret.Context)
 			} else {
-				result = fmt.Sprintf("Name: %s\nMatch: %s\n\n", secret.Secret.Name, secret.Match)
-			}
-			fmt.Print(result)
-
-			if outputFile != nil {
-				fmt.Fprintf(outputFile, "Source: %s\nName: %s\nMatch: %s\n\n", input, secret.Secret.Name, secret.Match)
+				result += fmt.Sprintf("Context: %s\n", secret.Context)
 			}
 		}
+		result += "\n"
+		fmt.Print(result)
 	}
 }
 
-func handleEndpoint(endpoints []string, input string, outputFile *os.File, colorize bool) {
-	if len(endpoints) > 0 {
-		if colorize {
-			fmt.Printf("[%s] Endpoints %s\n", aurora.Blue("INF"), input)
-		} else {
-			fmt.Printf("[INF] Endpoints %s\n", input)
-		}
-
-		for _, endpoint := range endpoints {
-			fmt.Println(endpoint)
-
-			if outputFile != nil {
-				fmt.Fprintf(outputFile, "Source: %s\nEndpoint: %s\n\n", input, endpoint)
-			}
-		}
-		fmt.Println("")
+func handleEndpoint(endpoints []string, input string, colorize bool) {
+	if len(endpoints) == 0 {
+		return
 	}
+	if colorize {
+		fmt.Printf("[%s] Endpoints %s\n", aurora.Blue("INF"), input)
+	} else {
+		fmt.Printf("[INF] Endpoints %s\n", input)
+	}
+
+	for _, endpoint := range endpoints {
+		fmt.Println(endpoint)
+	}
+	fmt.Println("")
 }
 
-func handleURL(urls []string, input string, outputFile *os.File, colorize bool) {
-	if len(urls) > 0 {
-		if colorize {
-			fmt.Printf("[%s] URLs %s\n", aurora.Blue("INF"), input)
-		} else {
-			fmt.Printf("[INF] URLs %s\n", input)
-		}
-
-		for _, URL := range urls {
-			fmt.Println(URL)
-
-			if outputFile != nil {
-				fmt.Fprintf(outputFile, "Source: %s\nURL: %s\n\n", input, URL)
-			}
-		}
-		fmt.Println("")
+func handleURL(urls []string, input string, colorize bool) {
+	if len(urls) == 0 {
+		return
 	}
+	if colorize {
+		fmt.Printf("[%s] URLs %s\n", aurora.Blue("INF"), input)
+	} else {
+		fmt.Printf("[INF] URLs %s\n", input)
+	}
+
+	for _, URL := range urls {
+		fmt.Println(URL)
+	}
+	fmt.Println("")
 }
 
 func parseURL(url string) (*urlutil.URL, error) {
@@ -822,13 +865,6 @@ func requestWithClient(client *http.Client, URL string, Header string) ([]byte, 
 	return body, nil
 }
 
-// request is kept for compatibility with previous call sites.
-func request(URL string, Header string, timeout int) ([]byte, error) {
-	client := newHTTPClient(timeout)
-	defer client.CloseIdleConnections()
-	return requestWithClient(client, URL, Header)
-}
-
 func printUsage() {
 	gologger.Print().Msgf("Extractify - A tool for extracting endpoints, URLs, and secrets from various sources\n")
 
@@ -852,7 +888,10 @@ func printUsage() {
 	gologger.Print().Msgf("\t-output,          	-o     Write JSON results to file")
 	gologger.Print().Msgf("\t-json,            	-j     JSON to stdout if no -o; with -o, JSON file only (no human console)")
 	gologger.Print().Msgf("\t-dedup                  Deduplicate URLs, endpoints, and secrets across sources (first file wins)")
-	gologger.Print().Msgf("\t-patterns,        	-p     Custom regex patterns file")
+	gologger.Print().Msgf("\t-patterns,        	-p     Custom secret rules file (.toml betterleaks config or legacy .json patterns)")
+	gologger.Print().Msgf("\t-min-confidence          Minimum secret confidence level (low, medium, high) [default: medium]")
+	gologger.Print().Msgf("\t-decode-depth            Recursive decode passes for secrets (e.g. base64/hex) [default: 0]")
+	gologger.Print().Msgf("\t-match-context           Capture surrounding context around secret matches (e.g. 1L or 1L,40C)")
 	gologger.Print().Msgf("\t-exclude,         	-ex    Exclude URL/endpoint matches (substring, glob, or re:regex, comma-separated)")
 	gologger.Print().Msgf("\t-exclude-file,    	-ef    File of exclude patterns (one per line, # comments)")
 	gologger.Print().Msgf("\t-no-default-excludes      Disable built-in default URL/endpoint excludes (e.g. w3.org)")
@@ -860,11 +899,11 @@ func printUsage() {
 	gologger.Print().Msgf("\t-scan-all-files          Disable default directory and binary file skipping in -f mode")
 	gologger.Print().Msgf("\t-version,         	-V     Show version information")
 	gologger.Print().Msgf("\t-no-color,        	-nc    Disable colorized output")
-	gologger.Print().Msgf("\t-filter-extension, -fe   Filter extensions in endpoint results (comma-separated)")
+	gologger.Print().Msgf("\t-filter-extension, -fe   Filter extensions in endpoint results [default: woff2,js,png,svg,webp,mp3,ttf,tsx,json]")
 
 	gologger.Print().Msgf("\nExamples:")
 	gologger.Print().Msgf("\textractify -u https://example.com")
-	gologger.Print().Msgf("\textractify -l urls.txt -es -o results.txt")
+	gologger.Print().Msgf("\textractify -l urls.txt -es -o results.json")
 	gologger.Print().Msgf("\textractify -f javascript_files/ -ea")
 	gologger.Print().Msgf("\textractify -f ./js/ -fe woff2,js,png -ex \"goog.,countries.json\" -dedup")
 	gologger.Print().Msgf("\textractify -f ./js/ -ef excludes.txt -dedup -j")

@@ -1,0 +1,135 @@
+# extractify extra rules for betterleaks.
+#
+# These are ports of extractify's built-in patterns that have no equivalent in
+# the default betterleaks ruleset — mostly bare-token formats that the default
+# rules only detect with assignment context, plus extractify's js-miner
+# catch-all. Everything else from the old extractify engine is covered by the
+# default betterleaks rules (see README for the audit table).
+
+title = "extractify extra rules"
+
+[[rules]]
+id = "amzn-mws-auth-token"
+description = "Amazon MWS authentication token, risking seller account access."
+regex = '''(?i)(amzn\.mws\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'''
+keywords = ["amzn.mws"]
+confidence = "high"
+
+[[rules]]
+id = "aws-session-token"
+description = "AWS session token assigned next to an aws session/token key, risking temporary API access."
+regex = '''(?i)(?:aws.?session|aws.?session.?token|aws.?token)["'`]?[\s]{0,30}(?::|=>|=)[\s]{0,30}["'`]?([a-z0-9_/+=.-]{16,1000})'''
+keywords = ["aws"]
+confidence = "medium"
+
+[[rules]]
+id = "google-calendar-embed-uri"
+description = "Google Calendar embed URI containing an embedded private calendar identifier."
+regex = '''(?i)(https\:\/\/([^\s'"]*)calendar\.google\.com\/calendar\/[0-9a-z\/]+\/embed\?src=[A-Za-z0-9%@&;=\-_\.\/]+)'''
+keywords = ["calendar.google.com"]
+confidence = "medium"
+
+[[rules]]
+id = "google-oauth-access-token"
+description = "Google OAuth access token (ya29.), risking Google API access."
+regex = '''\b(ya29\.[0-9A-Za-z_-]{20,100})(?:[^0-9A-Za-z_-]|$)'''
+keywords = ["ya29."]
+confidence = "high"
+
+[[rules]]
+id = "firebase-secret"
+description = "Firebase legacy secret, risking full Firebase project access."
+regex = '''\bAAAA[a-zA-Z0-9_-]{7}:[a-zA-Z0-9_-]{140}\b'''
+keywords = ["aaaa"]
+confidence = "high"
+
+[[rules]]
+id = "riot-games-api-key"
+description = "Riot Games API key, risking Riot developer API access."
+regex = '''\b(RGAPI-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b'''
+keywords = ["rgapi-"]
+confidence = "high"
+
+[[rules]]
+id = "stackhawk-api-key"
+description = "StackHawk API key, risking application security scanning configuration."
+regex = '''\b(hawk\.[0-9A-Za-z_-]{20}\.[0-9A-Za-z_-]{20})\b'''
+keywords = ["hawk."]
+confidence = "high"
+
+[[rules]]
+id = "dependency-track-api-key"
+description = "Dependency-Track API key, risking SBOM and vulnerability data access."
+regex = '''\b(odt_[A-Za-z0-9]{32,255})\b'''
+keywords = ["odt_"]
+confidence = "high"
+
+[[rules]]
+id = "jenkins-crumb-token"
+description = "Jenkins crumb token in a Jenkins-Crumb header, risking CSRF-protected Jenkins access."
+regex = '''Jenkins-Crumb:\s*([a-z0-9]{30,})'''
+keywords = ["jenkins-crumb"]
+confidence = "medium"
+
+[[rules]]
+id = "jenkins-token-or-crumb"
+description = "Token or crumb mentioned near a Jenkins reference, risking Jenkins API access."
+regex = '''(?i)jenkins.{0,10}(?:crumb)?.{0,10}\b([0-9a-f]{32,36})\b'''
+keywords = ["jenkins"]
+confidence = "low"
+
+[[rules]]
+id = "new-relic-license-key"
+description = "New Relic license key, risking telemetry data access."
+regex = '''\b([a-z0-9]{6}[a-f0-9]{30}nral)\b'''
+keywords = ["nral"]
+confidence = "high"
+
+[[rules]]
+id = "new-relic-api-service-key"
+description = "New Relic API service key, risking New Relic account access."
+regex = '''\b(nrak-[a-z0-9]{27})\b'''
+keywords = ["nrak-"]
+confidence = "high"
+
+[[rules]]
+id = "new-relic-admin-api-key"
+description = "New Relic admin API key, risking New Relic administration access."
+regex = '''\b(nraa-[a-f0-9]{27})\b'''
+keywords = ["nraa-"]
+confidence = "high"
+
+[[rules]]
+id = "new-relic-insights-insert-key"
+description = "New Relic Insights insert key, risking telemetry data pollution."
+regex = '''\b(nrii-[a-z0-9_-]{32})(?:[^a-z0-9_-]|$)'''
+keywords = ["nrii-"]
+confidence = "high"
+
+[[rules]]
+id = "new-relic-insights-query-key"
+description = "New Relic Insights query key, risking telemetry data access."
+regex = '''\b(nriq-[a-z0-9_-]{32})(?:[^a-z0-9_-]|$)'''
+keywords = ["nriq-"]
+confidence = "high"
+
+[[rules]]
+id = "new-relic-rest-api-key"
+description = "New Relic REST API key, risking New Relic account access."
+regex = '''\b(nrra-[a-f0-9]{42})\b'''
+keywords = ["nrra-"]
+confidence = "high"
+
+[[rules]]
+id = "new-relic-pixie-api-key"
+description = "New Relic Pixie API key, risking Pixie platform access."
+regex = '''\b(px-api-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\b'''
+keywords = ["px-api-"]
+confidence = "high"
+
+[[rules]]
+id = "new-relic-pixie-deploy-key"
+description = "New Relic Pixie deploy key, risking Pixie deployment access."
+regex = '''\b(px-dep-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\b'''
+keywords = ["px-dep-"]
+confidence = "high"

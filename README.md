@@ -7,9 +7,10 @@ Extractify extracts **endpoints**, **URLs**, and **secrets** from JavaScript and
 - **Concurrent scanning** for URL lists (configurable workers)
 - **Multiple inputs**: single URL, URL list file, directory walk, or stdin
 - **Selectable extractors**: endpoints (`-ee`), URLs (`-eu`), secrets (`-es`), or all (`-ea` / default)
+- **Secret engine powered by [betterleaks](https://github.com/betterleaks/betterleaks)**: 500+ maintained rules plus extractify extras, Aho-Corasick keyword prefilters, entropy and assignment guards, confidence classification, and optional base64/hex decode passes
 - **JSON output**: write with `-o` or print to stdout with `-json` (`-j`)
 - **Cross-file deduplication** with `-dedup` (first occurrence wins)
-- **Custom secret patterns** via JSON (`-p`)
+- **Custom secret rules**: native betterleaks TOML (`-p rules.toml`) or legacy extractify JSON (`-p patterns.json`)
 - **Endpoint noise reduction** (post-processing only; core regex unchanged): date masks, IANA timezones, common JS regex artifacts, MIME-like strings, and configurable extension filtering
 - **Configurable excludes** for URL/endpoint findings (substring, glob, or regex) and directory/binary file skipping
 
@@ -39,8 +40,11 @@ Run `extractify -h` for the full flag list. Common flags:
 | `-concurrent` | `-c` | Workers for URL mode (default `10`) |
 | `-timeout` | `-t` | HTTP timeout seconds (default `20`) |
 | `-header` | `-H` | Custom request header (`Name: value`) |
-| `-patterns` | `-p` | Custom secrets JSON file |
-| `-filter-extension` | `-fe` | Comma-separated extensions to drop from endpoint hits (default includes `woff2`) |
+| `-patterns` | `-p` | Custom secret rules file: `.toml` (betterleaks config) or legacy `.json` patterns |
+| `-min-confidence` | | Minimum secret confidence level (`low`, `medium`, `high`; default `medium` = low/info findings dropped) |
+| `-decode-depth` | | Recursive decode passes (e.g. base64/hex) when scanning secrets (default `0` = off) |
+| `-match-context` | | Capture surrounding context per secret (betterleaks grammar, e.g. `1L` or `1L,40C`) |
+| `-filter-extension` | `-fe` | Comma-separated extensions to drop from endpoint hits (default `woff2,js,png,svg,webp,mp3,ttf,tsx,json`) |
 | `-exclude` | `-ex` | Comma-separated URL/endpoint exclude patterns (substring, glob, or `re:regex`) |
 | `-exclude-file` | `-ef` | File of exclude patterns (one per line, `#` comments) |
 | `-no-default-excludes` | | Disable built-in default URL/endpoint excludes (e.g. `w3.org`) |
@@ -116,9 +120,34 @@ extractify -f ./js/ -fe woff2,js,png -ex "goog.,countries.json" -dedup
 extractify -f ./js/ -ef excludes.txt -dedup -j
 ```
 
-## Custom secret patterns
+## Custom secret rules
 
-Define patterns in JSON:
+`-p` accepts two formats, chosen by extension:
+
+### Native betterleaks TOML (`.toml`)
+
+Full betterleaks config power: custom rules, `keywords` for fast prefilters, per-rule `filter` expressions, `valueGroup`, and `[extend]` to build on the default ruleset (including `disabledRules`).
+
+```toml
+title = "my rules"
+
+# Build on the default ruleset and turn off what you do not want:
+[extend]
+useDefault = true
+disabledRules = ["jwt"]
+
+[[rules]]
+id = "internal-api-key"
+description = "Internal API key"
+regex = '''internal_[0-9a-f]{32}'''
+keywords = ["internal_"]
+```
+
+Rules without `[extend]` are additive on top of the defaults (a rule with the same ID as a built-in overrides it).
+
+### Legacy extractify JSON (`.json`)
+
+The original extractify schema still works and is converted to betterleaks rules; `FalsePositives` become per-rule filters and `Poc` joins the description:
 
 ```json
 [
@@ -136,7 +165,29 @@ Define patterns in JSON:
 extractify -u https://example.com -p patterns.json
 ```
 
+### Secret rule audit
+
+extractify previously shipped ~79 hand-maintained regexes. betterleaks' default ruleset covers most of them; the remainder (bare-token formats the default rules only detect with assignment context, plus the js-miner catch-all) ship embedded as `scanner/extra_rules.toml`. Notable mappings:
+
+| Old extractify pattern | betterleaks rule |
+|---|---|
+| AWS API Key / Secret / Session | `aws-access-token`, `aws-secret-access-key`, extra `aws-session-token` |
+| Github PAT / OAuth / App / Refresh | `github-pat`, `github-oauth`, `github-app-token`, extra rules |
+| Slack tokens / webhooks | `slack-*` rules, `discord-webhook-url`, `microsoft-teams-webhook` |
+| JWT | `jwt`, `jwt-base64` (entropy-filtered) |
+| Generic Keys | `generic-api-key`, `generic-password`, `generic-credential-uri` |
+| Google OAuth `ya29.` | extra `google-oauth-access-token` |
+| New Relic bare prefixes (`nrak-`, `nrii-`, …) | extra rules (default rules require `newrelic` context) |
+
+Rule names in output are betterleaks rule IDs (e.g. `github-pat`); extractify extras use slug IDs (e.g. `secrets-from-js-miner`).
+
+### Tuned for JavaScript recon
+
+extractify drops default rules that mostly match UI text in bundles: `generic-password` and `generic-username` are disabled out of the box (a custom `-p rules.toml` rule reusing the ID re-enables it), and `-min-confidence` defaults to `medium`, so low-confidence heuristic rules (`generic-api-key`, etc.) stay silent unless you pass `-min-confidence low`. Pass `-min-confidence high` for provider-rules-only output on JavaScript corpora.
+
 ## Development
+
+Requires **Go 1.26+** (the toolchain is downloaded automatically by Go when building).
 
 ```bash
 go test ./... -race
@@ -149,5 +200,6 @@ This project is licensed under the MIT License—see the LICENSE file.
 
 ## Acknowledgments
 
-- [Cariddi](https://github.com/edoardottt/cariddi) — secret detection patterns
+- [betterleaks](https://github.com/betterleaks/betterleaks) — secret detection engine and ruleset (MIT)
+- [Cariddi](https://github.com/edoardottt/cariddi) — original secret detection patterns (ported to `scanner/extra_rules.toml`)
 - [LinkFinder](https://github.com/GerbenJavado/LinkFinder) — endpoint extraction ideas
