@@ -175,6 +175,18 @@ With `-ast -json` in directory mode, two optional fields are added (omitted when
 
 They appear both as top-level document arrays and on each per-file target.
 
+### GraphQL AST & persisted queries (`rpc_and_realtime`)
+
+`-ast` also deterministically extracts compiled GraphQL documents and persisted-query metadata:
+
+- **`graphql_ast`** — compiled `graphql-tag` / Apollo `DocumentNode` object literals containing `kind: "OperationDefinition"`. Emits `operation` (`query`/`mutation`/`subscription`, default `query`), `name_or_url` (`name.value`, or `anonymous:<firstRootField>`), `method: "POST"`, `variables` from `variableDefinitions`, and `root_fields` from `selectionSet.selections` (`__typename` excluded). Fragment definitions, `possibleTypes` schema maps, and bare `Field` objects are ignored.
+- **`graphql_persisted`** — Apollo APQ / urql persisted-query payloads carrying `operationName` plus a sibling from `{query, variables, extensions, persistedQuery, sha256Hash, documentId}`. Emits `sha256_hash` (from `extensions.persistedQuery.sha256Hash`, `persistedQuery.sha256Hash`, `sha256Hash`, or `documentId`) and `variables` from the `variables` object.
+- **`graphql_operation`** — operation payloads with `operationName` + `query` but no persisted hash; `operation` is inferred from the query string (`query`/`mutation`/`subscription`) or `operationName` mutation verb, else `unknown`.
+
+Standalone `{ sha256Hash, name|operationName|id }` descriptors are also matched. Hits are deduplicated per file by `(operation, name_or_url)`, merging `variables`, `root_fields`, and `sha256_hash` across AST and persisted metadata. Telemetry/logging objects with only `operationName` are ignored.
+
+Output appears as `rpc_and_realtime` on each `-ast -json` target and at the top level, with `summary.rpc_and_realtime` counting hits. Each hit carries `kind`, `operation`, `name_or_url`, `method`, `variables`, `root_fields`, `sha256_hash`, `line`, and bounded `context`.
+
 ## Custom secret rules
 
 `-p` accepts two formats, chosen by extension:

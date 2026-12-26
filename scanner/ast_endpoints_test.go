@@ -447,3 +447,184 @@ func TestEndpointsMatchDetailedThreeContexts(t *testing.T) {
 		t.Errorf("top context should be call site, got %q", hit.Contexts[0])
 	}
 }
+
+// ---------------------------------------------------------------------------
+// GraphQL AST + persisted query extraction (v2.3)
+// ---------------------------------------------------------------------------
+
+func findRPC(res *ASTAnalysis, kind, operation, name string) *RPCHit {
+	for i := range res.RPCHits {
+		h := &res.RPCHits[i]
+		if h.Kind != kind {
+			continue
+		}
+		if operation != "" && h.Operation != operation {
+			continue
+		}
+		if name != "" && h.NameOrURL != name {
+			continue
+		}
+		return h
+	}
+	return nil
+}
+
+func TestGraphQLCompiledOperationDefinition(t *testing.T) {
+	src := []byte(`const doc = {
+  kind: "Document",
+  definitions: [
+    {
+      kind: "OperationDefinition",
+      operation: "mutation",
+      name: { kind: "Name", value: "CompletePasskeyRegistration" },
+      variableDefinitions: [
+        { kind: "VariableDefinition", variable: { kind: "Variable", name: { kind: "Name", value: "input" } } },
+      ],
+      selectionSet: {
+        kind: "SelectionSet",
+        selections: [
+          { kind: "Field", name: { kind: "Name", value: "completePasskeyRegistration" } },
+          { kind: "Field", name: { kind: "Name", value: "__typename" } },
+        ],
+      },
+    },
+  ],
+};`)
+	res := AnalyzeEndpointsAST(src, analyzeOpts())
+	h := findRPC(res, "graphql_ast", "mutation", "CompletePasskeyRegistration")
+	if h == nil {
+		t.Fatalf("missing graphql_ast mutation; rpc=%+v", res.RPCHits)
+	}
+	if h.Method != "POST" {
+		t.Errorf("method = %q, want POST", h.Method)
+	}
+	if got := strings.Join(h.Variables, ","); got != "input" {
+		t.Errorf("variables = %q, want input", got)
+	}
+	if got := strings.Join(h.RootFields, ","); got != "completePasskeyRegistration" {
+		t.Errorf("root_fields = %q, want completePasskeyRegistration (__typename excluded)", got)
+	}
+	if h.Line <= 0 || h.Context == "" {
+		t.Errorf("line/context missing: line=%d ctx=%q", h.Line, h.Context)
+	}
+}
+
+func TestGraphQLAnonymousOperationFallsBackToFirstField(t *testing.T) {
+	src := []byte(`const doc = {
+  kind: "OperationDefinition",
+  operation: "query",
+  selectionSet: { selections: [
+    { kind: "Field", name: { kind: "Name", value: "removePasskey" } },
+  ] },
+};`)
+	res := AnalyzeEndpointsAST(src, analyzeOpts())
+	if findRPC(res, "graphql_ast", "query", "anonymous:removePasskey") == nil {
+		t.Errorf("missing anonymous fallback; rpc=%+v", res.RPCHits)
+	}
+}
+
+func TestGraphQLPersistedQueryAPQ(t *testing.T) {
+	src := []byte(`send({
+  operationName: "GetAgentProfile",
+  variables: { agencyId: e },
+  extensions: {
+    persistedQuery: {
+      version: 1,
+      sha256Hash: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+    },
+  },
+});`)
+	res := AnalyzeEndpointsAST(src, analyzeOpts())
+	h := findRPC(res, "graphql_persisted", "", "GetAgentProfile")
+	if h == nil {
+		t.Fatalf("missing graphql_persisted; rpc=%+v", res.RPCHits)
+	}
+	if h.SHA256Hash != "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2" {
+		t.Errorf("sha256_hash = %q", h.SHA256Hash)
+	}
+	if got := strings.Join(h.Variables, ","); got != "agencyId" {
+		t.Errorf("variables = %q, want agencyId", got)
+	}
+	if h.Method != "POST" {
+		t.Errorf("method = %q, want POST", h.Method)
+	}
+}
+
+func TestGraphQLPlainOperationWithoutHash(t *testing.T) {
+	src := []byte(`client.mutate({ operationName: "CreateOrder", query: "mutation CreateOrder($id: ID) { createOrder }" });`)
+	res := AnalyzeEndpointsAST(src, analyzeOpts())
+	h := findRPC(res, "graphql_operation", "mutation", "CreateOrder")
+	if h == nil {
+		t.Fatalf("missing graphql_operation mutation; rpc=%+v", res.RPCHits)
+	}
+	if h.SHA256Hash != "" {
+		t.Errorf("sha256_hash should be empty without persisted metadata: %q", h.SHA256Hash)
+	}
+}
+
+func TestGraphQLStandalonePersistedQueryDescriptor(t *testing.T) {
+	src := []byte(`const descriptor = {
+  operationName: "GetPasskeys",
+  persistedQuery: { version: 1, sha256Hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+};`)
+	res := AnalyzeEndpointsAST(src, analyzeOpts())
+	if findRPC(res, "graphql_persisted", "", "GetPasskeys") == nil {
+		t.Errorf("missing standalone persisted descriptor; rpc=%+v", res.RPCHits)
+	}
+}
+
+func TestGraphQLASTDedupMergesMetadata(t *testing.T) {
+	src := []byte(`const doc = {
+  kind: "OperationDefinition", operation: "query",
+  name: { kind: "Name", value: "GetAgentProfile" },
+  variableDefinitions: [ { variable: { name: { kind: "Name", value: "agencyId" } } } ],
+  selectionSet: { selections: [ { kind: "Field", name: { kind: "Name", value: "agentProfile" } } ] },
+};
+const apq = {
+  operationName: "GetAgentProfile",
+  variables: { agencyId: e },
+  extensions: { persistedQuery: { sha256Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } },
+};`)
+	res := AnalyzeEndpointsAST(src, analyzeOpts())
+	count := 0
+	var h *RPCHit
+	for i := range res.RPCHits {
+		if res.RPCHits[i].NameOrURL == "GetAgentProfile" {
+			count++
+			h = &res.RPCHits[i]
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 deduped GetAgentProfile hit, got %d: %+v", count, res.RPCHits)
+	}
+	if h.SHA256Hash == "" || len(h.Variables) != 1 || len(h.RootFields) != 1 {
+		t.Errorf("merged metadata incomplete: %+v", h)
+	}
+}
+
+func TestGraphQLNegativeNoiseCases(t *testing.T) {
+	src := []byte(`
+const frag = {
+  kind: "FragmentDefinition",
+  name: { kind: "Name", value: "PasskeyFields" },
+  selectionSet: { selections: [ { kind: "Field", name: { kind: "Name", value: "id" } } ] },
+};
+const possibleTypes = {
+  PasskeyAuthChallengeResponse: ["RegistrationOptions", "AuthenticationOptions"],
+  User: ["Member", "Guest"],
+};
+const log = { operationName: "click", level: "info" };
+const telemetry = { operationName: "VAC_EgClickstreamError", eventName: "vac.runtime" };
+`)
+	res := AnalyzeEndpointsAST(src, analyzeOpts())
+	if len(res.RPCHits) != 0 {
+		t.Errorf("negative noise emitted RPC hits: %+v", res.RPCHits)
+	}
+
+	// possibleTypes must never produce graphql_ast or persisted hits either.
+	src2 := []byte(`const schema = { possibleTypes: { PasskeyAuthChallengeResponse: ["RegistrationOptions"] } };`)
+	res2 := AnalyzeEndpointsAST(src2, analyzeOpts())
+	if len(res2.RPCHits) != 0 {
+		t.Errorf("possibleTypes emitted RPC hits: %+v", res2.RPCHits)
+	}
+}

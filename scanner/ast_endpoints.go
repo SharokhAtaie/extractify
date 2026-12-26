@@ -72,6 +72,8 @@ type ASTAnalysis struct {
 	DroppedNoise     []DroppedNoise
 	DetectedWrappers []WrapperSummary
 	IndirectWrappers []IndirectWrapperHit
+	RPCHits          []RPCHit
+	RPCAndRealtime   []RPCHit
 	consumedSpans    []byteSpan
 }
 
@@ -143,6 +145,8 @@ func AnalyzeEndpointsAST(body []byte, opts ASTOptions) (res *ASTAnalysis) {
 	res.ClientRoutes = ast.ClientRoutes
 	res.DetectedWrappers = ast.DetectedWrappers
 	res.IndirectWrappers = ast.IndirectWrappers
+	res.RPCHits = ast.RPCHits
+	res.RPCAndRealtime = ast.RPCAndRealtime
 	res.consumedSpans = ast.consumedSpans
 
 	regexLeftovers(body, opts, res, astPanicked)
@@ -288,6 +292,11 @@ func runASTPasses(body []byte, opts ASTOptions, out *ASTAnalysis) {
 	// (these node types are not visited by jsluice's built-in GetURLs query).
 	extractJSXRoutes(analyzer, routeAccs, bodyStr, lines)
 	extractRouteConfigs(analyzer, routeAccs, bodyStr, lines)
+	if hits, spans := extractRPCHits(bodyStr, opts, lines); len(hits) > 0 || len(spans) > 0 {
+		out.RPCHits = hits
+		out.RPCAndRealtime = hits
+		out.consumedSpans = append(out.consumedSpans, spans...)
+	}
 
 	if opts.CrossFile != nil {
 		resolveKey := opts.FileKey

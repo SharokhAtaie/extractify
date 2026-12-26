@@ -708,6 +708,9 @@ func scanResultHasAnyFinding(r ScanResult, opt *options) bool {
 		if len(r.AST.DetectedWrappers) > 0 || len(r.AST.IndirectWrappers) > 0 {
 			return true
 		}
+		if len(r.AST.RPCHits) > 0 {
+			return true
+		}
 		if opt.includeNoise && len(r.AST.DroppedNoise) > 0 {
 			return true
 		}
@@ -767,11 +770,12 @@ func encodeJSONResults(w io.Writer, aggregated []ScanResult, opt *options) error
 
 // astSummary is the per-bucket count summary emitted with -ast -json.
 type astSummary struct {
-	APIEndpoints int `json:"api_endpoints"`
-	ClientRoutes int `json:"client_routes"`
-	Ambiguous    int `json:"ambiguous"`
-	DroppedNoise int `json:"dropped_noise"`
-	Total        int `json:"total"`
+	APIEndpoints   int `json:"api_endpoints"`
+	ClientRoutes   int `json:"client_routes"`
+	RPCAndRealtime int `json:"rpc_and_realtime"`
+	Ambiguous      int `json:"ambiguous"`
+	DroppedNoise   int `json:"dropped_noise"`
+	Total          int `json:"total"`
 }
 
 // astJSONTarget is one scanned source's deterministic triage buckets.
@@ -779,6 +783,7 @@ type astJSONTarget struct {
 	Source           string                       `json:"source"`
 	APIEndpoints     []scanner.APIEndpoint        `json:"api_endpoints"`
 	ClientRoutes     []scanner.ClientRoute        `json:"client_routes"`
+	RPCAndRealtime   []scanner.RPCHit             `json:"rpc_and_realtime"`
 	Ambiguous        []scanner.AmbiguousItem      `json:"ambiguous"`
 	DroppedNoise     []scanner.DroppedNoise       `json:"dropped_noise,omitempty"`
 	DetectedWrappers []scanner.WrapperSummary     `json:"detected_wrappers,omitempty"`
@@ -790,13 +795,15 @@ type astJSONDocument struct {
 	Summary          astSummary                   `json:"summary"`
 	DetectedWrappers []scanner.WrapperSummary     `json:"detected_wrappers,omitempty"`
 	IndirectWrappers []scanner.IndirectWrapperHit `json:"indirect_wrappers,omitempty"`
+	RPCAndRealtime   []scanner.RPCHit             `json:"rpc_and_realtime"`
 	Targets          []astJSONTarget              `json:"targets"`
 }
 
 func encodeASTJSONResults(w io.Writer, aggregated []ScanResult, opt *options) error {
 	doc := astJSONDocument{
-		Summary: astSummary{},
-		Targets: make([]astJSONTarget, 0, len(aggregated)),
+		Summary:        astSummary{},
+		RPCAndRealtime: []scanner.RPCHit{},
+		Targets:        make([]astJSONTarget, 0, len(aggregated)),
 	}
 	for _, r := range aggregated {
 		if r.Error != nil || r.AST == nil {
@@ -805,13 +812,16 @@ func encodeASTJSONResults(w io.Writer, aggregated []ScanResult, opt *options) er
 		ast := r.AST
 		doc.Summary.APIEndpoints += len(ast.APIEndpoints)
 		doc.Summary.ClientRoutes += len(ast.ClientRoutes)
+		doc.Summary.RPCAndRealtime += len(ast.RPCHits)
 		doc.Summary.Ambiguous += len(ast.Ambiguous)
 		doc.Summary.DroppedNoise += len(ast.DroppedNoise)
 		doc.DetectedWrappers = append(doc.DetectedWrappers, ast.DetectedWrappers...)
 		doc.IndirectWrappers = append(doc.IndirectWrappers, ast.IndirectWrappers...)
+		doc.RPCAndRealtime = append(doc.RPCAndRealtime, ast.RPCHits...)
 
 		if len(ast.APIEndpoints) == 0 && len(ast.ClientRoutes) == 0 && len(ast.Ambiguous) == 0 &&
 			len(ast.DetectedWrappers) == 0 && len(ast.IndirectWrappers) == 0 &&
+			len(ast.RPCHits) == 0 &&
 			!(opt.includeNoise && len(ast.DroppedNoise) > 0) {
 			continue
 		}
@@ -819,6 +829,7 @@ func encodeASTJSONResults(w io.Writer, aggregated []ScanResult, opt *options) er
 			Source:           r.Source,
 			APIEndpoints:     nonNilAPI(ast.APIEndpoints),
 			ClientRoutes:     nonNilRoutes(ast.ClientRoutes),
+			RPCAndRealtime:   nonNilRPC(ast.RPCHits),
 			Ambiguous:        nonNilAmbiguous(ast.Ambiguous),
 			DetectedWrappers: ast.DetectedWrappers,
 			IndirectWrappers: ast.IndirectWrappers,
@@ -828,7 +839,7 @@ func encodeASTJSONResults(w io.Writer, aggregated []ScanResult, opt *options) er
 		}
 		doc.Targets = append(doc.Targets, target)
 	}
-	doc.Summary.Total = doc.Summary.APIEndpoints + doc.Summary.ClientRoutes +
+	doc.Summary.Total = doc.Summary.APIEndpoints + doc.Summary.ClientRoutes + doc.Summary.RPCAndRealtime +
 		doc.Summary.Ambiguous + doc.Summary.DroppedNoise
 
 	enc := json.NewEncoder(w)
@@ -860,6 +871,13 @@ func nonNilAmbiguous(in []scanner.AmbiguousItem) []scanner.AmbiguousItem {
 func nonNilNoise(in []scanner.DroppedNoise) []scanner.DroppedNoise {
 	if in == nil {
 		return []scanner.DroppedNoise{}
+	}
+	return in
+}
+
+func nonNilRPC(in []scanner.RPCHit) []scanner.RPCHit {
+	if in == nil {
+		return []scanner.RPCHit{}
 	}
 	return in
 }
@@ -939,6 +957,27 @@ func handleAST(ast *scanner.ASTAnalysis, input string, colorize, includeNoise bo
 		printHeader("Client Routes")
 		for _, rt := range ast.ClientRoutes {
 			fmt.Printf("%s  [%s, line %d]\n", rt.URL, rt.Via, rt.Line)
+		}
+		fmt.Println("")
+	}
+	if len(ast.RPCHits) > 0 {
+		printHeader("RPC & Realtime")
+		for _, rpc := range ast.RPCHits {
+			line := fmt.Sprintf("%s %s %s", rpc.Kind, rpc.Operation, rpc.NameOrURL)
+			if rpc.Method != "" {
+				line += "  method=" + rpc.Method
+			}
+			if len(rpc.Variables) > 0 {
+				line += "  vars=" + strings.Join(rpc.Variables, ",")
+			}
+			if len(rpc.RootFields) > 0 {
+				line += "  fields=" + strings.Join(rpc.RootFields, ",")
+			}
+			if rpc.SHA256Hash != "" {
+				line += "  sha256=" + rpc.SHA256Hash
+			}
+			line += fmt.Sprintf("  [line %d]", rpc.Line)
+			fmt.Println(line)
 		}
 		fmt.Println("")
 	}
