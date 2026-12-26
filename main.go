@@ -55,6 +55,11 @@ type options struct {
 	noDefaultExcludes bool
 	excludeDir        goflags.StringSlice
 	scanAllFiles      bool
+	// AST hybrid analyzer & agent-ready output options.
+	ast          bool
+	epContext    string
+	ambiguousTSV string
+	includeNoise bool
 }
 
 // Version of the current build
@@ -100,6 +105,13 @@ func main() {
 		flagSet.BoolVar(&opt.scanAllFiles, "scan-all-files", false, "Disable default directory and binary file skipping in -f mode"),
 	)
 
+	flagSet.CreateGroup("AST", "AST & Agent Output",
+		flagSet.BoolVar(&opt.ast, "ast", false, "Enable hybrid jsluice AST + regex endpoint analyzer with deterministic 4-bucket triage"),
+		flagSet.StringVar(&opt.epContext, "ep-context", scanner.DefaultEndpointContext, "Dual-bounded endpoint context window (NL,MC, e.g. 2L,160C; 0 to disable)"),
+		flagSet.StringVar(&opt.ambiguousTSV, "ambiguous-tsv", "", "Write AMBIGUOUS endpoint items across all scanned files to a compact TSV file"),
+		flagSet.BoolVar(&opt.includeNoise, "include-noise", false, "Include DROPPED_NOISE items in JSON output"),
+	)
+
 	if err := flagSet.Parse(); err != nil {
 		gologger.Fatal().Msgf("Could not parse flags: %s\n", err)
 	}
@@ -125,6 +137,12 @@ func main() {
 	if opt.decodeDepth < 0 {
 		logWarn(opt, "invalid -decode-depth %d, falling back to 0", opt.decodeDepth)
 		opt.decodeDepth = 0
+	}
+	if opt.epContext != "" {
+		if _, _, err := scanner.ParseContextWindow(opt.epContext); err != nil {
+			logWarn(opt, "invalid -ep-context %q: %v; falling back to %s", opt.epContext, err, scanner.DefaultEndpointContext)
+			opt.epContext = scanner.DefaultEndpointContext
+		}
 	}
 
 	// Build the scanner once: all regexes, extensions, and excludes are
@@ -356,6 +374,8 @@ func buildScanner(opt *options) (*scannerHandle, error) {
 		WantSecrets:        opt.extractSecrets,
 		WantURLs:           opt.extractURLs,
 		WantEndpoints:      opt.extractEndpoints,
+		WantAST:            opt.ast,
+		EndpointContext:    opt.epContext,
 	})
 	if err != nil {
 		return nil, err
@@ -391,6 +411,7 @@ type ScanResult struct {
 	Secrets   []scanner.SecretMatched
 	URLs      []string
 	Endpoints []string
+	AST       *scanner.ASTAnalysis
 	Error     error
 	idx       int
 	ordered   bool
@@ -414,6 +435,7 @@ func worker(client *http.Client, jobs <-chan string, results chan<- ScanResult, 
 		result.Secrets = out.Secrets
 		result.URLs = out.URLs
 		result.Endpoints = out.Endpoints
+		result.AST = out.AST
 
 		results <- result
 	}
@@ -436,12 +458,12 @@ func processInputFile(filePath string, opt *options, sc *scannerHandle, results 
 		logInfo(opt, "Processing file: %s", filePath)
 	}
 
-	processFileAt(filePath, 0, opt, sc, results)
+	processFileAt(filePath, 0, opt, sc, results, nil, "")
 }
 
 // processFileAt reads, sniff-checks, and scans one file, emitting an ordered
 // ScanResult (empty on skip/error so ordering in the collector is preserved).
-func processFileAt(path string, idx int, opt *options, sc *scannerHandle, results chan<- ScanResult) {
+func processFileAt(path string, idx int, opt *options, sc *scannerHandle, results chan<- ScanResult, cross *scanner.CrossFileIndex, fileKey string) {
 	result := ScanResult{Source: path, idx: idx, ordered: true}
 	defer func() { results <- result }()
 
@@ -456,10 +478,11 @@ func processFileAt(path string, idx int, opt *options, sc *scannerHandle, result
 		return
 	}
 
-	out := sc.Scan(path, data)
+	out := sc.ScanWithCrossFile(path, data, cross, fileKey)
 	result.Secrets = out.Secrets
 	result.URLs = out.URLs
 	result.Endpoints = out.Endpoints
+	result.AST = out.AST
 }
 
 // Process a directory recursively with opt.concurrent workers. Files are
@@ -504,6 +527,23 @@ func processDirectory(dirPath string, opt *options, sc *scannerHandle, results c
 		return
 	}
 
+	// Pass 1: for AST directory scans, build the lightweight cross-file
+	// wrapper/constant index from all JS/TS files before workers start.
+	// Each file is parsed and its syntax tree released before the next file,
+	// so memory stays bounded by the small extracted structs.
+	var cross *scanner.CrossFileIndex
+	if opt.ast {
+		jsPaths := make([]string, 0, len(files))
+		for _, f := range files {
+			if scanner.IsJSSourceFile(f.path) {
+				jsPaths = append(jsPaths, f.path)
+			}
+		}
+		if len(jsPaths) > 0 {
+			cross = scanner.BuildCrossFileIndex(dirPath, jsPaths, scanner.DefaultASTMaxFileBytes)
+		}
+	}
+
 	jobs := make(chan fileJob, opt.concurrent)
 	var wg sync.WaitGroup
 	for i := 0; i < opt.concurrent; i++ {
@@ -511,7 +551,8 @@ func processDirectory(dirPath string, opt *options, sc *scannerHandle, results c
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
-				processFileAt(job.path, job.idx, opt, sc, results)
+				key := scanner.ModuleKeyForPath(dirPath, job.path)
+				processFileAt(job.path, job.idx, opt, sc, results, cross, key)
 			}
 		}()
 	}
@@ -528,7 +569,7 @@ func processDirectory(dirPath string, opt *options, sc *scannerHandle, results c
 // stay deterministic while scanning runs in parallel.
 func collectResults(results <-chan ScanResult, outputFile *os.File, opt *options, humanConsole, writeJSON bool) {
 	var aggregated []ScanResult
-	needAgg := writeJSON || (humanConsole && opt.dedup)
+	needAgg := writeJSON || (humanConsole && opt.dedup) || opt.ambiguousTSV != ""
 
 	nextIdx := 0
 	pending := make(map[int]ScanResult)
@@ -540,8 +581,7 @@ func collectResults(results <-chan ScanResult, outputFile *os.File, opt *options
 		}
 
 		if humanConsole && !opt.dedup {
-			handleResults(opt.extractEndpoints, opt.extractURLs, opt.extractSecrets,
-				r.Secrets, r.URLs, r.Endpoints, r.Source, !opt.noColor)
+			handleResults(opt, r, !opt.noColor)
 		}
 
 		if needAgg {
@@ -586,8 +626,15 @@ func collectResults(results <-chan ScanResult, outputFile *os.File, opt *options
 
 	if humanConsole && opt.dedup {
 		for _, r := range outData {
-			handleResults(opt.extractEndpoints, opt.extractURLs, opt.extractSecrets,
-				r.Secrets, r.URLs, r.Endpoints, r.Source, !opt.noColor)
+			handleResults(opt, r, !opt.noColor)
+		}
+	}
+
+	if opt.ambiguousTSV != "" {
+		if err := writeAmbiguousTSV(opt.ambiguousTSV, outData); err != nil {
+			logError(opt, "failed to write ambiguous TSV %s: %v", opt.ambiguousTSV, err)
+		} else {
+			logInfo(opt, "Ambiguous TSV saved to %s", opt.ambiguousTSV)
 		}
 	}
 
@@ -617,7 +664,7 @@ func dedupScanResults(in []ScanResult, opt *options) []ScanResult {
 	out := make([]ScanResult, 0, len(in))
 
 	for _, r := range in {
-		nr := ScanResult{Source: r.Source}
+		nr := ScanResult{Source: r.Source, AST: r.AST}
 		if opt.extractURLs {
 			for _, u := range r.URLs {
 				if _, ok := seenURL[u]; ok {
@@ -654,6 +701,17 @@ func dedupScanResults(in []ScanResult, opt *options) []ScanResult {
 }
 
 func scanResultHasAnyFinding(r ScanResult, opt *options) bool {
+	if opt.ast && r.AST != nil {
+		if len(r.AST.APIEndpoints) > 0 || len(r.AST.ClientRoutes) > 0 || len(r.AST.Ambiguous) > 0 {
+			return true
+		}
+		if len(r.AST.DetectedWrappers) > 0 || len(r.AST.IndirectWrappers) > 0 {
+			return true
+		}
+		if opt.includeNoise && len(r.AST.DroppedNoise) > 0 {
+			return true
+		}
+	}
 	if opt.extractURLs && len(r.URLs) > 0 {
 		return true
 	}
@@ -667,6 +725,9 @@ func scanResultHasAnyFinding(r ScanResult, opt *options) bool {
 }
 
 func encodeJSONResults(w io.Writer, aggregated []ScanResult, opt *options) error {
+	if opt.ast {
+		return encodeASTJSONResults(w, aggregated, opt)
+	}
 	type jsonRow struct {
 		Source    string   `json:"source"`
 		URLs      []string `json:"urls,omitempty"`
@@ -704,16 +765,207 @@ func encodeJSONResults(w io.Writer, aggregated []ScanResult, opt *options) error
 	return enc.Encode(rows)
 }
 
-func handleResults(extractEndpoints, extractURLs, extractSecrets bool, secrets []scanner.SecretMatched, urls, endpoints []string, input string, colorize bool) {
-	if extractSecrets {
-		handleSecret(secrets, input, colorize)
+// astSummary is the per-bucket count summary emitted with -ast -json.
+type astSummary struct {
+	APIEndpoints int `json:"api_endpoints"`
+	ClientRoutes int `json:"client_routes"`
+	Ambiguous    int `json:"ambiguous"`
+	DroppedNoise int `json:"dropped_noise"`
+	Total        int `json:"total"`
+}
+
+// astJSONTarget is one scanned source's deterministic triage buckets.
+type astJSONTarget struct {
+	Source           string                       `json:"source"`
+	APIEndpoints     []scanner.APIEndpoint        `json:"api_endpoints"`
+	ClientRoutes     []scanner.ClientRoute        `json:"client_routes"`
+	Ambiguous        []scanner.AmbiguousItem      `json:"ambiguous"`
+	DroppedNoise     []scanner.DroppedNoise       `json:"dropped_noise,omitempty"`
+	DetectedWrappers []scanner.WrapperSummary     `json:"detected_wrappers,omitempty"`
+	IndirectWrappers []scanner.IndirectWrapperHit `json:"indirect_wrappers,omitempty"`
+}
+
+// astJSONDocument is the structured -ast -json output.
+type astJSONDocument struct {
+	Summary          astSummary                   `json:"summary"`
+	DetectedWrappers []scanner.WrapperSummary     `json:"detected_wrappers,omitempty"`
+	IndirectWrappers []scanner.IndirectWrapperHit `json:"indirect_wrappers,omitempty"`
+	Targets          []astJSONTarget              `json:"targets"`
+}
+
+func encodeASTJSONResults(w io.Writer, aggregated []ScanResult, opt *options) error {
+	doc := astJSONDocument{
+		Summary: astSummary{},
+		Targets: make([]astJSONTarget, 0, len(aggregated)),
 	}
-	if extractURLs {
-		handleURL(urls, input, colorize)
+	for _, r := range aggregated {
+		if r.Error != nil || r.AST == nil {
+			continue
+		}
+		ast := r.AST
+		doc.Summary.APIEndpoints += len(ast.APIEndpoints)
+		doc.Summary.ClientRoutes += len(ast.ClientRoutes)
+		doc.Summary.Ambiguous += len(ast.Ambiguous)
+		doc.Summary.DroppedNoise += len(ast.DroppedNoise)
+		doc.DetectedWrappers = append(doc.DetectedWrappers, ast.DetectedWrappers...)
+		doc.IndirectWrappers = append(doc.IndirectWrappers, ast.IndirectWrappers...)
+
+		if len(ast.APIEndpoints) == 0 && len(ast.ClientRoutes) == 0 && len(ast.Ambiguous) == 0 &&
+			len(ast.DetectedWrappers) == 0 && len(ast.IndirectWrappers) == 0 &&
+			!(opt.includeNoise && len(ast.DroppedNoise) > 0) {
+			continue
+		}
+		target := astJSONTarget{
+			Source:           r.Source,
+			APIEndpoints:     nonNilAPI(ast.APIEndpoints),
+			ClientRoutes:     nonNilRoutes(ast.ClientRoutes),
+			Ambiguous:        nonNilAmbiguous(ast.Ambiguous),
+			DetectedWrappers: ast.DetectedWrappers,
+			IndirectWrappers: ast.IndirectWrappers,
+		}
+		if opt.includeNoise {
+			target.DroppedNoise = nonNilNoise(ast.DroppedNoise)
+		}
+		doc.Targets = append(doc.Targets, target)
 	}
-	if extractEndpoints {
-		handleEndpoint(endpoints, input, colorize)
+	doc.Summary.Total = doc.Summary.APIEndpoints + doc.Summary.ClientRoutes +
+		doc.Summary.Ambiguous + doc.Summary.DroppedNoise
+
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(doc)
+}
+
+func nonNilAPI(in []scanner.APIEndpoint) []scanner.APIEndpoint {
+	if in == nil {
+		return []scanner.APIEndpoint{}
 	}
+	return in
+}
+
+func nonNilRoutes(in []scanner.ClientRoute) []scanner.ClientRoute {
+	if in == nil {
+		return []scanner.ClientRoute{}
+	}
+	return in
+}
+
+func nonNilAmbiguous(in []scanner.AmbiguousItem) []scanner.AmbiguousItem {
+	if in == nil {
+		return []scanner.AmbiguousItem{}
+	}
+	return in
+}
+
+func nonNilNoise(in []scanner.DroppedNoise) []scanner.DroppedNoise {
+	if in == nil {
+		return []scanner.DroppedNoise{}
+	}
+	return in
+}
+
+// writeAmbiguousTSV writes all AMBIGUOUS items across scanned sources as
+// compact TSV for single-shot LLM batch triage:
+//
+//	id	value	file:line	ast_hint	context
+func writeAmbiguousTSV(path string, results []ScanResult) error {
+	var b strings.Builder
+	id := 0
+	for _, r := range results {
+		if r.AST == nil {
+			continue
+		}
+		for _, item := range r.AST.Ambiguous {
+			ctx := ""
+			if len(item.Contexts) > 0 {
+				ctx = item.Contexts[0]
+			}
+			ctx = strings.ReplaceAll(ctx, "\r", "\\r")
+			ctx = strings.ReplaceAll(ctx, "\n", "\\n")
+			ctx = strings.ReplaceAll(ctx, "\t", "\\t")
+			id++
+			fmt.Fprintf(&b, "%d\t%s\t%s:%d\t%s\t%s\n", id, item.Value, r.Source, item.Line, item.ASTHint, ctx)
+		}
+	}
+	return os.WriteFile(path, []byte(b.String()), 0o644)
+}
+
+func handleResults(opt *options, r ScanResult, colorize bool) {
+	if opt.ast {
+		handleAST(r.AST, r.Source, colorize, opt.includeNoise)
+		return
+	}
+	if opt.extractSecrets {
+		handleSecret(r.Secrets, r.Source, colorize)
+	}
+	if opt.extractURLs {
+		handleURL(r.URLs, r.Source, colorize)
+	}
+	if opt.extractEndpoints {
+		handleEndpoint(r.Endpoints, r.Source, colorize)
+	}
+}
+
+// handleAST prints the deterministic 4-bucket triage for one source.
+func handleAST(ast *scanner.ASTAnalysis, input string, colorize, includeNoise bool) {
+	if ast == nil {
+		return
+	}
+	printHeader := func(label string) {
+		if colorize {
+			fmt.Printf("[%s] %s %s\n", aurora.Blue("INF"), label, input)
+		} else {
+			fmt.Printf("[INF] %s %s\n", label, input)
+		}
+	}
+	if len(ast.APIEndpoints) > 0 {
+		printHeader("API Endpoints")
+		for _, ep := range ast.APIEndpoints {
+			line := fmt.Sprintf("%s %s", ep.Method, ep.URL)
+			if ep.SourceType != "" {
+				line += fmt.Sprintf("  [%s, line %d]", ep.SourceType, ep.Line)
+			}
+			if len(ep.QueryParams) > 0 {
+				line += "  query=" + strings.Join(ep.QueryParams, ",")
+			}
+			if len(ep.BodyParams) > 0 {
+				line += "  body=" + strings.Join(ep.BodyParams, ",")
+			}
+			fmt.Println(line)
+		}
+		fmt.Println("")
+	}
+	if len(ast.ClientRoutes) > 0 {
+		printHeader("Client Routes")
+		for _, rt := range ast.ClientRoutes {
+			fmt.Printf("%s  [%s, line %d]\n", rt.URL, rt.Via, rt.Line)
+		}
+		fmt.Println("")
+	}
+	if len(ast.Ambiguous) > 0 {
+		printHeader("Ambiguous")
+		for _, a := range ast.Ambiguous {
+			line := fmt.Sprintf("%s  [%s, line %d]", a.Value, a.ASTHint, a.Line)
+			if len(a.Contexts) > 0 {
+				line += "\n  ctx: " + singleLine(a.Contexts[0])
+			}
+			fmt.Println(line)
+		}
+		fmt.Println("")
+	}
+	if includeNoise && len(ast.DroppedNoise) > 0 {
+		printHeader("Dropped Noise")
+		for _, n := range ast.DroppedNoise {
+			fmt.Printf("%s  [%s, line %d]\n", n.Value, n.Reason, n.Line)
+		}
+		fmt.Println("")
+	}
+}
+
+func singleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", " \\n ")
+	return s
 }
 
 func handleSecret(secrets []scanner.SecretMatched, input string, colorize bool) {
@@ -892,6 +1144,10 @@ func printUsage() {
 	gologger.Print().Msgf("\t-min-confidence          Minimum secret confidence level (low, medium, high) [default: medium]")
 	gologger.Print().Msgf("\t-decode-depth            Recursive decode passes for secrets (e.g. base64/hex) [default: 0]")
 	gologger.Print().Msgf("\t-match-context           Capture surrounding context around secret matches (e.g. 1L or 1L,40C)")
+	gologger.Print().Msgf("\t-ast                     Enable hybrid jsluice AST + regex endpoint analyzer with 4-bucket triage")
+	gologger.Print().Msgf("\t-ep-context              Endpoint dual-bounded context window [default: 2L,160C]")
+	gologger.Print().Msgf("\t-ambiguous-tsv           Write AMBIGUOUS endpoint items to a compact TSV file")
+	gologger.Print().Msgf("\t-include-noise           Include DROPPED_NOISE items in -ast JSON output")
 	gologger.Print().Msgf("\t-exclude,         	-ex    Exclude URL/endpoint matches (substring, glob, or re:regex, comma-separated)")
 	gologger.Print().Msgf("\t-exclude-file,    	-ef    File of exclude patterns (one per line, # comments)")
 	gologger.Print().Msgf("\t-no-default-excludes      Disable built-in default URL/endpoint excludes (e.g. w3.org)")

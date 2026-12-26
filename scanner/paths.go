@@ -1,8 +1,12 @@
 package scanner
 
 import (
+	"fmt"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/projectdiscovery/gologger"
 )
@@ -12,8 +16,9 @@ import (
 // strictly in post-processing (README: "post-processing only; core regex unchanged").
 func EndpointsMatchWithOptions(Body []byte, FilterExtensions []string, excluder *Excluder) []string {
 	normalizedExts := ensureNormalizedExtensions(FilterExtensions)
+	bodyStr := string(Body)
 
-	matches := endpointsRe.FindAllStringSubmatch(string(Body), -1)
+	matches := endpointsRe.FindAllStringSubmatch(bodyStr, -1)
 
 	var cleanedMatches []string
 	seenLines := make(map[string]struct{}, len(matches))
@@ -24,80 +29,413 @@ func EndpointsMatchWithOptions(Body []byte, FilterExtensions []string, excluder 
 		if len(match) > 1 {
 			cleanedMatch := match[1]
 
-			// Skip empty matches
-			if cleanedMatch == "" {
+			if !endpointCandidateAllowed(cleanedMatch, normalizedExts, excluder, false) {
 				continue
-			}
-
-			// Skip giant encoded base64 blobs (e.g. window.atob("...") with / chars)
-			if looksLikeBase64Blob(cleanedMatch) {
-				continue
-			}
-
-			// Skip pure MIME type strings and media-type prefixes
-			lower := asciiLower(cleanedMatch)
-			if isMimeTypeString(lower) {
-				continue
-			}
-
-			// Skip date format placeholders (e.g. M/d/yyyy, YYYY-MM-DD) without changing the main regex
-			if looksLikeDateFormatPlaceholder(cleanedMatch) {
-				continue
-			}
-
-			// Skip RegExp.prototype fragments captured as paths, e.g. /.source, /.exec, /.test
-			if looksLikeRegExpProtoFragment(cleanedMatch) {
-				continue
-			}
-
-			// Skip JS regex literal tails, e.g. /g), /gi, /g, /g.test( (not /graph, /g.json)
-			if looksLikeJSRegexTail(cleanedMatch) {
-				continue
-			}
-
-			if strings.HasPrefix(cleanedMatch, "//") {
-				continue
-			}
-
-			// Skip IANA timezone IDs (e.g. Europe/London, America/New_York, Etc/GMT-0)
-			if looksLikeIANATimeZoneID(cleanedMatch) {
-				continue
-			}
-
-			// Skip user-configured excludes
-			if excluder.Match(cleanedMatch) {
-				continue
-			}
-
-			// Check if the cleanedMatch has an excluded extension, ignoring
-			// any query string or fragment (e.g. /app.js?v=1, /font.woff2#h)
-			extCandidate := lower
-			if i := strings.IndexAny(extCandidate, "?#"); i >= 0 {
-				extCandidate = extCandidate[:i]
-			}
-			include := true
-			for _, ext := range normalizedExts {
-				if hasExcludedExtension(extCandidate, ext) {
-					include = false
-					break
-				}
 			}
 
 			// Check for duplicates; clone hits from large bodies so the input
 			// buffer is not pinned by small substrings
-			if include {
-				if _, dup := seenLines[cleanedMatch]; !dup {
-					if pinLargeBody {
-						cleanedMatch = strings.Clone(cleanedMatch)
-					}
-					cleanedMatches = append(cleanedMatches, cleanedMatch)
-					seenLines[cleanedMatch] = struct{}{}
+			if _, dup := seenLines[cleanedMatch]; !dup {
+				if pinLargeBody {
+					cleanedMatch = strings.Clone(cleanedMatch)
 				}
+				cleanedMatches = append(cleanedMatches, cleanedMatch)
+				seenLines[cleanedMatch] = struct{}{}
 			}
 		}
 	}
 
 	return cleanedMatches
+}
+
+// endpointCandidateAllowed runs the post-processing filters shared by the
+// legacy regex extractor and EndpointsMatchDetailed. keepNumericMask keeps
+// numeric input masks (e.g. "99/99/9999") so the AST triage can record them
+// as DROPPED_NOISE instead of silently losing them.
+func endpointCandidateAllowed(cleanedMatch string, normalizedExts []string, excluder *Excluder, keepNumericMask bool) bool {
+	// Skip empty matches
+	if cleanedMatch == "" {
+		return false
+	}
+
+	// Skip giant encoded base64 blobs (e.g. window.atob("...") with / chars)
+	if looksLikeBase64Blob(cleanedMatch) {
+		return false
+	}
+
+	// Skip pure MIME type strings and media-type prefixes
+	lower := asciiLower(cleanedMatch)
+	if isMimeTypeString(lower) {
+		return false
+	}
+
+	// Skip numeric/symbol input masks (99/99/9999, ##/##/####) without changing the main regex
+	if !keepNumericMask && looksLikeNumericDateMask(cleanedMatch) {
+		return false
+	}
+
+	// Skip date format placeholders (e.g. M/d/yyyy, YYYY-MM-DD) without changing the main regex
+	if looksLikeDateFormatPlaceholder(cleanedMatch) {
+		return false
+	}
+
+	// Skip RegExp.prototype fragments captured as paths, e.g. /.source, /.exec, /.test
+	if looksLikeRegExpProtoFragment(cleanedMatch) {
+		return false
+	}
+
+	// Skip JS regex literal tails, e.g. /g), /gi, /g, /g.test( (not /graph, /g.json)
+	if looksLikeJSRegexTail(cleanedMatch) {
+		return false
+	}
+
+	if strings.HasPrefix(cleanedMatch, "//") {
+		return false
+	}
+
+	// Skip IANA timezone IDs (e.g. Europe/London, America/New_York, Etc/GMT-0)
+	if looksLikeIANATimeZoneID(cleanedMatch) {
+		return false
+	}
+
+	// Skip user-configured excludes
+	if excluder.Match(cleanedMatch) {
+		return false
+	}
+
+	// Check if the cleanedMatch has an excluded extension, ignoring
+	// any query string or fragment (e.g. /app.js?v=1, /font.woff2#h)
+	extCandidate := lower
+	if i := strings.IndexAny(extCandidate, "?#"); i >= 0 {
+		extCandidate = extCandidate[:i]
+	}
+	for _, ext := range normalizedExts {
+		if hasExcludedExtension(extCandidate, ext) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// EndpointOccurrence is a byte span and 1-based line number where an endpoint
+// value appeared in the source body.
+type EndpointOccurrence struct {
+	Start int `json:"start"`
+	End   int `json:"end"`
+	Line  int `json:"line"`
+}
+
+// RegexEndpointHit is one unique regex endpoint candidate with bounded,
+// scored contexts and the byte range/line of its best-scoring occurrence.
+type RegexEndpointHit struct {
+	Value       string               `json:"value"`
+	Line        int                  `json:"line"`
+	Contexts    []string             `json:"contexts,omitempty"`
+	Start       int                  `json:"start"`
+	End         int                  `json:"end"`
+	Occurrences []EndpointOccurrence `json:"occurrences,omitempty"`
+}
+
+type scoredContext struct {
+	text  string
+	score int
+	order int
+}
+
+// endpointHitBuilder accumulates distinct scored contexts and the best
+// occurrence while scanning regex matches.
+type endpointHitBuilder struct {
+	hit           RegexEndpointHit
+	contextScores []scoredContext
+	bestScore     int
+	bestOrder     int
+	hasBest       bool
+}
+
+func (b *endpointHitBuilder) insertContext(ctx string, score int, order *int) {
+	if ctx == "" {
+		return
+	}
+	score = scoreContext(ctx)
+	for _, c := range b.contextScores {
+		if c.text == ctx {
+			return
+		}
+	}
+	c := scoredContext{text: ctx, score: score, order: *order}
+	*order++
+	b.contextScores = append(b.contextScores, c)
+
+	// Order contexts by score (desc), discovery order on ties, keep top 3.
+	sort.SliceStable(b.contextScores, func(i, j int) bool {
+		if b.contextScores[i].score != b.contextScores[j].score {
+			return b.contextScores[i].score > b.contextScores[j].score
+		}
+		return b.contextScores[i].order < b.contextScores[j].order
+	})
+	if len(b.contextScores) > 3 {
+		b.contextScores = b.contextScores[:3]
+	}
+	b.hit.Contexts = b.hit.Contexts[:0]
+	for _, c := range b.contextScores {
+		b.hit.Contexts = append(b.hit.Contexts, c.text)
+	}
+}
+
+func (b *endpointHitBuilder) considerBest(line, start, end, score, order int) {
+	if !b.hasBest || score > b.bestScore || (score == b.bestScore && order < b.bestOrder) {
+		b.hasBest = true
+		b.bestScore = score
+		b.bestOrder = order
+		b.hit.Line = line
+		b.hit.Start = start
+		b.hit.End = end
+	}
+}
+
+// EndpointsMatchDetailed extracts endpoint candidates with the same regex and
+// filters as EndpointsMatchWithOptions, but retains up to 3 highest-scoring
+// distinct bounded contexts per value and the line of the best occurrence.
+func EndpointsMatchDetailed(body []byte, filterExts []string, excluder *Excluder, maxLines, maxChars int) []RegexEndpointHit {
+	return endpointsMatchDetailed(body, filterExts, excluder, maxLines, maxChars, false)
+}
+
+func endpointsMatchDetailed(body []byte, filterExts []string, excluder *Excluder, maxLines, maxChars int, keepNumericMask bool) []RegexEndpointHit {
+	normalizedExts := ensureNormalizedExtensions(filterExts)
+	bodyStr := string(body)
+	indices := endpointsRe.FindAllStringSubmatchIndex(bodyStr, -1)
+	if len(indices) == 0 {
+		return nil
+	}
+
+	pinLargeBody := len(body) > largeBodyCloneThreshold
+	builders := make([]*endpointHitBuilder, 0, len(indices))
+	byValue := make(map[string]*endpointHitBuilder, len(indices))
+	contextOrder := 0
+
+	line := 1
+	linePos := 0
+
+	for _, idx := range indices {
+		if len(idx) < 4 {
+			continue
+		}
+		start, end := idx[2], idx[3]
+		if start < 0 || end < 0 || end > len(bodyStr) || start > end {
+			continue
+		}
+
+		if start > linePos {
+			line += strings.Count(bodyStr[linePos:start], "\n")
+			linePos = start
+		}
+
+		value := bodyStr[start:end]
+		if !endpointCandidateAllowed(value, normalizedExts, excluder, keepNumericMask) {
+			continue
+		}
+
+		ctx := extractBoundedContext(bodyStr, start, end, maxLines, maxChars)
+		if ctx == "" {
+			ctx = bodyStr[start:end]
+		}
+		score := scoreContext(ctx)
+		order := contextOrder
+		if ctx != "" {
+			contextOrder++
+		}
+
+		b := byValue[value]
+		if b == nil {
+			if pinLargeBody {
+				value = strings.Clone(value)
+				ctx = strings.Clone(ctx)
+			}
+			b = &endpointHitBuilder{hit: RegexEndpointHit{Value: value}}
+			byValue[value] = b
+			builders = append(builders, b)
+		}
+
+		if len(b.hit.Occurrences) < 32 {
+			b.hit.Occurrences = append(b.hit.Occurrences, EndpointOccurrence{Start: start, End: end, Line: line})
+		}
+		b.insertContext(ctx, score, &contextOrder)
+		b.considerBest(line, start, end, score, order)
+	}
+
+	out := make([]RegexEndpointHit, 0, len(builders))
+	for _, b := range builders {
+		out = append(out, b.hit)
+	}
+	return out
+}
+
+// looksLikeNumericDateMask reports pure numeric/symbol input masks such as
+// "99/99/9999", "00/00/0000", or "##/##/####": two or more segments separated
+// by '/' or '-' where every character is one of 9, 0, #, _.
+func looksLikeNumericDateMask(s string) bool {
+	if !strings.ContainsAny(s, "/-") {
+		return false
+	}
+	var parts []string
+	if strings.Contains(s, "/") && strings.Contains(s, "-") {
+		return false
+	}
+	if strings.Contains(s, "/") {
+		parts = strings.Split(s, "/")
+	} else {
+		parts = strings.Split(s, "-")
+	}
+	if len(parts) < 2 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			switch p[i] {
+			case '9', '0', '#', '_':
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ParseContextWindow parses the "NL,MC" dual-bounded context grammar shared
+// with -match-context (e.g. "2L,160C"). "0" or "" disables the context.
+// Returns maxLines and maxChars; unspecified bounds are zero (meaning that
+// bound is not applied).
+func ParseContextWindow(spec string) (maxLines, maxChars int, err error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" || spec == "0" {
+		return 0, 0, nil
+	}
+	for _, tok := range strings.Split(spec, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return 0, 0, fmt.Errorf("empty token in context window %q", spec)
+		}
+		if len(tok) < 2 {
+			return 0, 0, fmt.Errorf("invalid context window token %q", tok)
+		}
+		unit := tok[len(tok)-1]
+		numStr := strings.TrimSpace(tok[:len(tok)-1])
+		numStr = strings.TrimPrefix(strings.TrimPrefix(numStr, "+"), "-")
+		n, convErr := strconv.Atoi(numStr)
+		if convErr != nil || n < 0 {
+			return 0, 0, fmt.Errorf("invalid context window token %q", tok)
+		}
+		switch unit {
+		case 'L', 'l':
+			maxLines = n
+		case 'C', 'c':
+			maxChars = n
+		default:
+			return 0, 0, fmt.Errorf("invalid context window unit %q", tok)
+		}
+	}
+	return maxLines, maxChars, nil
+}
+
+// extractBoundedContext returns context around body[start:end] spanning at
+// most maxLines lines AND at most maxChars bytes on each side. Both bounds are
+// clipped to UTF-8 rune boundaries. maxLines<=0 or maxChars<=0 means that bound
+// is not applied; if both are <=0, "" is returned.
+func extractBoundedContext(body string, start, end, maxLines, maxChars int) string {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(body) {
+		end = len(body)
+	}
+	if start > end {
+		return ""
+	}
+	if maxLines <= 0 && maxChars <= 0 {
+		return ""
+	}
+
+	// Line bounds: up to maxLines complete lines before and after the line
+	// containing the match. Char bounds then clip each side to maxChars.
+	left := start
+	if maxLines > 0 {
+		lineStart := strings.LastIndexByte(body[:start], '\n') + 1
+		left = lineStart
+		cur := lineStart
+		for i := 0; i < maxLines && cur > 0; i++ {
+			cur = strings.LastIndexByte(body[:cur-1], '\n') + 1
+			left = cur
+		}
+	}
+	right := end
+	if maxLines > 0 {
+		lineEnd := len(body)
+		if nl := strings.IndexByte(body[end:], '\n'); nl >= 0 {
+			lineEnd = end + nl
+		}
+		right = lineEnd
+		cur := lineEnd
+		for i := 0; i < maxLines && cur < len(body); i++ {
+			nl := strings.IndexByte(body[cur+1:], '\n')
+			if nl < 0 {
+				right = len(body)
+				cur = len(body)
+				break
+			}
+			cur = cur + 1 + nl
+			right = cur
+		}
+	}
+	if maxChars > 0 {
+		if start-left > maxChars {
+			left = start - maxChars
+		}
+		if right-end > maxChars {
+			right = end + maxChars
+		}
+	}
+	for left < start && !utf8.RuneStart(body[left]) {
+		left++
+	}
+	for right > end && right < len(body) && !utf8.RuneStart(body[right]) {
+		right--
+	}
+
+	return body[left:right]
+}
+
+// scoreContext scores a context snippet: HTTP/routing call sites score high,
+// UI/noise contexts are penalized.
+func scoreContext(ctx string) int {
+	if ctx == "" {
+		return 0
+	}
+	lower := asciiLower(ctx)
+	score := 0
+	for _, p := range contextScoreHighSignals {
+		if strings.Contains(lower, p) {
+			score += 4
+		}
+	}
+	for _, p := range contextScoreNoiseSignals {
+		if strings.Contains(lower, p) {
+			score -= 3
+		}
+	}
+	return score
+}
+
+var contextScoreHighSignals = [...]string{
+	"fetch(", "axios", ".post(", ".put(", ".patch(", ".delete(", ".get(",
+	"request(", "url:", "endpoint", "route", "navigate(", "path:",
+}
+
+var contextScoreNoiseSignals = [...]string{
+	"icon", "placeholder", "mask", "createasyncthunk", "classname", "data-testid",
 }
 
 // EndpointsMatch extracts endpoints from byte data, filtering out the given

@@ -11,7 +11,8 @@ Extractify extracts **endpoints**, **URLs**, and **secrets** from JavaScript and
 - **JSON output**: write with `-o` or print to stdout with `-json` (`-j`)
 - **Cross-file deduplication** with `-dedup` (first occurrence wins)
 - **Custom secret rules**: native betterleaks TOML (`-p rules.toml`) or legacy extractify JSON (`-p patterns.json`)
-- **Endpoint noise reduction** (post-processing only; core regex unchanged): date masks, IANA timezones, common JS regex artifacts, MIME-like strings, and configurable extension filtering
+- **Endpoint noise reduction** (post-processing only; core regex unchanged): date masks, numeric input masks, IANA timezones, common JS regex artifacts, MIME-like strings, and configurable extension filtering
+- **Hybrid AST endpoint triage (`-ast`)**: pure-Go [jsluice](https://github.com/praetorian-inc/jsluice) / tree-sitter AST pass combined with the regex pass, classifying findings into deterministic `API_ENDPOINT`, `CLIENT_ROUTE`, `AMBIGUOUS`, and `DROPPED_NOISE` buckets with dual-bounded context windows and per-file size/panic guards
 - **Configurable excludes** for URL/endpoint findings (substring, glob, or regex) and directory/binary file skipping
 
 ## Installation
@@ -44,6 +45,10 @@ Run `extractify -h` for the full flag list. Common flags:
 | `-min-confidence` | | Minimum secret confidence level (`low`, `medium`, `high`; default `medium` = low/info findings dropped) |
 | `-decode-depth` | | Recursive decode passes (e.g. base64/hex) when scanning secrets (default `0` = off) |
 | `-match-context` | | Capture surrounding context per secret (betterleaks grammar, e.g. `1L` or `1L,40C`) |
+| `-ast` | | Enable hybrid AST + regex endpoint analyzer and deterministic 4-bucket triage |
+| `-ep-context` | | Dual-bounded endpoint context window, `NL,MC` grammar (default `2L,160C`; `0` disables) |
+| `-ambiguous-tsv` | | Write only `AMBIGUOUS` items across all scanned files to a compact TSV file |
+| `-include-noise` | | Include `DROPPED_NOISE` items in `-ast` JSON/console output |
 | `-filter-extension` | `-fe` | Comma-separated extensions to drop from endpoint hits (default `woff2,js,png,svg,webp,mp3,ttf,tsx,json`) |
 | `-exclude` | `-ex` | Comma-separated URL/endpoint exclude patterns (substring, glob, or `re:regex`) |
 | `-exclude-file` | `-ef` | File of exclude patterns (one per line, `#` comments) |
@@ -119,6 +124,56 @@ extractify -f ./js/ -fe woff2,js,png -ex "goog.,countries.json" -dedup
 # Exclude file
 extractify -f ./js/ -ef excludes.txt -dedup -j
 ```
+
+### AST endpoint triage (`-ast`)
+
+`-ast` runs a pure-Go tree-sitter/jsluice AST pass alongside the unchanged regex extraction and sorts the results into four deterministic buckets:
+
+- **`API_ENDPOINT`** — confirmed HTTP calls (`fetch`, XHR, jQuery, `axios.*`, API-client heuristics) with `method`, `query_params`, `body_params`, `headers`, `content_type`, `source_type`, `line`, and bounded `context`.
+- **`CLIENT_ROUTE`** — confirmed SPA routes (`<Route path>`, `<Link to>`, `<NavLink to>`, `<Navigate to>`, `navigate()`/`router.push()`/`router.replace()`, route config objects with `path` + `element|component|lazy`).
+- **`AMBIGUOUS`** — regex catches the AST could not prove API, route, or noise; carries a short `ast_hint` (e.g. `const:EP`, `argOf:customBridge.invoke`) and up to 3 scored bounded contexts.
+- **`DROPPED_NOISE`** — regex hits excluded by their AST role (JSX noise attributes, `createAsyncThunk`/`console.*`/`Error` calls, noise object keys such as `mask`/`icon`/locale keys). Omitted unless `-include-noise` is set.
+
+Per-file guards: parsing is wrapped in `recover()` and files larger than 5 MB skip the AST pass, falling back cleanly to the regex pass. Context windows (`-ep-context`, default `2L,160C`) are bounded by both lines and bytes per side so 1-line minified bundles stay small.
+
+```bash
+# Hybrid AST triage, human output
+extractify -f ./dist/ -ast -ee
+
+# Structured JSON with summary counts and per-target buckets
+extractify -f ./dist/ -ast -json -include-noise > triage.json
+
+# Export ambiguous items for single-shot LLM batch triage (TSV: id, value, file:line, ast_hint, context)
+extractify -f ./dist/ -ast -ee -ambiguous-tsv ambiguous.tsv
+
+# Disable context capture for maximum token savings
+extractify -f ./dist/ -ast -json -ep-context 0
+```
+
+With `-ast` and `-json`/`-o`, output is a JSON object with `summary` (bucket counts) and `targets`, each holding `source` plus `api_endpoints`, `client_routes`, `ambiguous`, and (with `-include-noise`) `dropped_noise`.
+
+### Cross-file wrapper resolution (2-pass engine)
+
+When `-ast` scans a directory, Extractify runs a deterministic 2-pass, cross-file engine at 0 LLM tokens:
+
+1. **Pass 1 (index)** — each JS/TS file is parsed once; only lightweight strings/structs are retained and the syntax tree is released before the next file, so memory stays bounded on 2,000+ unpacked Webpack/Next.js/Vite modules. The `CrossFileIndex` records:
+   - exported string constants, templates, concatenations, and flat string-map objects (`ENDPOINTS.USERS`), plus 1-hop `export { X } from "./module-Y.js"` re-exports;
+   - exported HTTP wrapper functions/arrows/class methods/object properties that call a known sink (`fetch`, `axios`, `XHR.open`, `$fetch`, `ofetch`, `ky`, `this.http.*`, or a file-local `axios.create`/`ky.create`/`ofetch.create` instance) with a URL argument derived from one of their own parameters — positional or options-object (`path`/`url`/`endpoint`/`uri`/`route`) — including 1-hop wrapper chaining (wrapper B calling imported wrapper A and inheriting A's `BaseURL`/sink);
+   - exported React Context providers/hooks that call `createContext`/`useContext` as `indirect_wrappers` for optional Serena LSP follow-up.
+   - files are indexed by normalized relative path and by numeric Webpack module ID (`module-200.js` → `"200"`).
+   - **raw Webpack/Next.js chunks** (not Wakaru-unpacked): inline module factories like `{ 43215: function(e,t,n){...} }` inside `__LOADABLE_LOADED_CHUNKS__`/`webpackChunk*.push`, exports through `n.d(t, { aG: () => local })` / `n.d(t, {}, { ... })`, and numeric `n(43215)` requires are indexed too. Inline module wrappers are reported as `<moduleID>.<export>` (e.g. `43215.aG`) and resolved across chunk files by module ID.
+2. **Pass 2 (resolve)** — each file's ESM namespace/named/default imports, CommonJS `require("...")`, and Wakaru numeric `require(200)` bindings are resolved against the index. Wrapper call sites (`Ds.aG(...)`, `aG(...)`, `req({ path, ... })`, `export default { aG: ... }` property calls, aliased imports) are evaluated with 1-hop cross-file constant folding in templates, `+` concatenation, array `.join("/")`, and direct arguments. Unresolved runtime variables stay as `${varName}`.
+
+Resolved calls are emitted directly into `API_ENDPOINT` with `source_type: "wrapper:<targetFile>#<exportName>"` (for example `wrapper:module-200.js#aG`) even when the resolved path has no slash or remains a template (`https://api.example.com/v1/orders/${fg}`), and the consumed call-site strings/templates are classified so they are not duplicated into `AMBIGUOUS`. Calls to unrelated imported helpers that never invoke an HTTP sink are never promoted.
+
+`AMBIGUOUS` output is bounded: `ast_hint` values are collapsed to a single line and capped (anonymous/IIFE callees show as `<anonymous>` instead of echoing the function body), and contexts are limited by `-ep-context` (`2L,160C` default), so large minified bundles do not dump source text into console or JSON output.
+
+With `-ast -json` in directory mode, two optional fields are added (omitted when empty):
+
+- **`detected_wrappers`** — `file`, `export_name`, `method`, `base_url`, `param_style` (`positional` or `options_object`), and `line`.
+- **`indirect_wrappers`** — `file`, `export_name`, `kind` (`react_context_hook`), `line`, and bounded `context`.
+
+They appear both as top-level document arrays and on each per-file target.
 
 ## Custom secret rules
 
